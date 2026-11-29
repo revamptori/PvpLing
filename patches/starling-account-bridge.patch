@@ -1,0 +1,386 @@
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index a10228c9..3d1c18f2 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -10476,6 +10476,7 @@ impl Game<'_> {
+                     self.client_tick_steps(steps, Some(event_loop))?;
+                     self.extras_frame(elapsed);
+                     self.extras_retry()?;
++                    self.account_bridge_step()?;
+                     self.apply_mouse_look();
+                     self.input_look(elapsed.as_secs_f32());
+                     self.kinetics_frame();
+diff --git a/crates/horizon-client/src/game/native_hooks/base.rs b/crates/horizon-client/src/game/native_hooks/base.rs
+index 9aad7e6d..407e1488 100644
+--- a/crates/horizon-client/src/game/native_hooks/base.rs
++++ b/crates/horizon-client/src/game/native_hooks/base.rs
+@@ -4725,6 +4725,9 @@ impl Game<'_> {
+         if Self::another_mods(mod_id) {
+             return None;
+         }
++        if key == crate::game::account_bridge::BRIDGE_STATUS_KEY {
++            return crate::game::account_bridge::status_json();
++        }
+         self.stored_setting(mod_id, key)
+     }
+     pub(super) fn stored_setting(&self, mod_id: &str, key: &str) -> Option<String> {
+@@ -4735,6 +4738,10 @@ impl Game<'_> {
+         if Self::another_mods(mod_id) {
+             return;
+         }
++        if key == crate::game::account_bridge::BRIDGE_ACTION_KEY {
++            crate::game::account_bridge::dispatch_action(value);
++            return;
++        }
+         self.store_setting(mod_id, key, value);
+     }
+     pub(super) fn store_setting(&self, mod_id: &str, key: &str, value: &str) -> bool {
+diff --git a/crates/horizon-client/src/game/starling/account_bridge.rs b/crates/horizon-client/src/game/starling/account_bridge.rs
+new file mode 100644
+index 00000000..66a3cdca
+--- /dev/null
++++ b/crates/horizon-client/src/game/starling/account_bridge.rs
+@@ -0,0 +1,343 @@
++//! Zero-token native mod bridge for Starling's Android/in-game account manager
++//! (`horizon_client::accounts` + `starling_account`).
++//!
++//! Exposes two owner-checked synthetic setting keys on `Game::setting` / `Game::set_setting`
++//! without altering the frozen `horizon-mod-api` v0.2 wire ABI:
++//! - `__starling_account_status`: read-only JSON summary of saved profile metadata
++//!   (`key`, `name`, `uuid`, `provider`, `active`) and current sign-in flow stage.
++//!   Access tokens, refresh tokens, passwords, and Android Keystore blobs never leave
++//!   `horizon_client::accounts::store()`.
++//! - `__starling_account_action`: action dispatch (`select`, `add_offline`, `start_microsoft`,
++//!   `start_ely`, `remove`, `cancel`, `open_browser`) plus clean world/server session
++//!   transition once `horizon_client::accounts::state()` settles.
++
++use super::Game;
++use horizon_client::accounts::{self, Provider, SignInStage, State};
++use horizon_protocol::crypto::{offline_uuid, uuid_string};
++use serde::{Deserialize, Serialize};
++use std::sync::{Mutex, OnceLock, PoisonError};
++
++pub(in crate::game) const BRIDGE_STATUS_KEY: &str = "__starling_account_status";
++pub(in crate::game) const BRIDGE_ACTION_KEY: &str = "__starling_account_action";
++const BRIDGE_PROTOCOL_VERSION: u32 = 1;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++enum AccountProvider {
++    Microsoft,
++    ElyBy,
++    Offline,
++}
++
++#[derive(Clone, Debug, Serialize)]
++struct SavedProfile {
++    key: String,
++    name: String,
++    uuid: String,
++    provider: AccountProvider,
++    active: bool,
++}
++
++#[derive(Clone, Debug, Serialize)]
++#[serde(tag = "kind", rename_all = "snake_case")]
++enum BridgeFlowStatus {
++    Idle,
++    Prompt {
++        user_code: String,
++        verification_uri: String,
++    },
++    Progress {
++        stage: String,
++    },
++    Error {
++        message: String,
++    },
++}
++
++#[derive(Clone, Debug, Serialize)]
++struct BridgeStatusPayload {
++    protocol: u32,
++    profiles: Vec<SavedProfile>,
++    active_key: Option<String>,
++    flow: BridgeFlowStatus,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
++#[serde(rename_all = "snake_case")]
++enum SessionTransitionPolicy {
++    DisconnectToTitle,
++    #[default]
++    ReconnectIfRemote,
++}
++
++#[derive(Deserialize)]
++#[serde(tag = "op", rename_all = "snake_case")]
++enum BridgeActionRequest {
++    Select {
++        key: String,
++        #[serde(default)]
++        session_policy: SessionTransitionPolicy,
++    },
++    AddOffline {
++        name: String,
++        #[serde(default = "default_true")]
++        select_now: bool,
++        #[serde(default)]
++        session_policy: SessionTransitionPolicy,
++    },
++    StartMicrosoft,
++    StartEly {
++        username: String,
++        password: String,
++        totp: Option<String>,
++    },
++    Remove {
++        key: String,
++    },
++    Cancel,
++    OpenBrowser {
++        url: String,
++    },
++}
++
++const fn default_true() -> bool {
++    true
++}
++
++#[derive(Default)]
++struct PendingBridgeSwitch {
++    policy: Option<SessionTransitionPolicy>,
++    target_key: Option<String>,
++}
++
++fn pending() -> std::sync::MutexGuard<'static, PendingBridgeSwitch> {
++    static PENDING: OnceLock<Mutex<PendingBridgeSwitch>> = OnceLock::new();
++    PENDING
++        .get_or_init(Mutex::default)
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++}
++
++fn format_compact_uuid(raw: &str) -> String {
++    u128::from_str_radix(&raw.replace('-', ""), 16)
++        .map(uuid_string)
++        .unwrap_or_else(|_| raw.to_owned())
++}
++
++fn stage_label(stage: SignInStage) -> &'static str {
++    match stage {
++        SignInStage::Xbox => "Authenticating with Xbox Live...",
++        SignInStage::XboxSecurity => "Authorizing Xbox Security Token (XSTS)...",
++        SignInStage::Minecraft => "Exchanging Minecraft Services session...",
++        SignInStage::Ownership => "Verifying Minecraft Java Edition entitlement...",
++        SignInStage::Profile => "Fetching Minecraft profile & skin...",
++        SignInStage::Saving => "Sealing token in Android Keystore...",
++    }
++}
++
++fn allowed_verification_url(url: &str) -> bool {
++    let Some(rest) = url.strip_prefix("https://") else {
++        return false;
++    };
++    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
++    matches!(
++        host,
++        "microsoft.com"
++            | "www.microsoft.com"
++            | "login.live.com"
++            | "login.microsoftonline.com"
++            | "ely.by"
++            | "account.ely.by"
++    )
++}
++
++/// Serializes non-secret saved profile metadata and current sign-in flow stage.
++pub(in crate::game) fn status_json() -> Option<String> {
++    if !accounts::in_game() {
++        return None;
++    }
++    let list = accounts::profiles();
++    let active_key = list.player().map(|p| p.key());
++    let mut profiles = Vec::with_capacity(list.accounts.len() + list.offline.len());
++
++    for acc in &list.accounts {
++        let key = acc.key();
++        let active = active_key.as_deref() == Some(key.as_str());
++        let provider = match acc.provider {
++            Provider::Microsoft => AccountProvider::Microsoft,
++            Provider::Ely => AccountProvider::ElyBy,
++        };
++        profiles.push(SavedProfile {
++            key,
++            name: acc.name.clone(),
++            uuid: format_compact_uuid(&acc.uuid),
++            provider,
++            active,
++        });
++    }
++    for name in &list.offline {
++        let key = format!("offline:{name}");
++        let active = active_key.as_deref() == Some(key.as_str());
++        profiles.push(SavedProfile {
++            key,
++            name: name.clone(),
++            uuid: uuid_string(offline_uuid(name)),
++            provider: AccountProvider::Offline,
++            active,
++        });
++    }
++
++    let flow = match accounts::state() {
++        State::Offline | State::SignedIn(_) | State::OfflineProfile(_) => BridgeFlowStatus::Idle,
++        State::Resuming => BridgeFlowStatus::Progress {
++            stage: "Refreshing session...".into(),
++        },
++        State::Starting => BridgeFlowStatus::Progress {
++            stage: "Starting sign-in...".into(),
++        },
++        State::Progress(stage) => BridgeFlowStatus::Progress {
++            stage: stage_label(stage).into(),
++        },
++        State::Code { code, link } => BridgeFlowStatus::Prompt {
++            user_code: code,
++            verification_uri: link,
++        },
++        State::Failed(message) => BridgeFlowStatus::Error { message },
++    };
++
++    serde_json::to_string(&BridgeStatusPayload {
++        protocol: BRIDGE_PROTOCOL_VERSION,
++        profiles,
++        active_key,
++        flow,
++    })
++    .ok()
++}
++
++/// Dispatches an owner-checked account action from a native mod without persisting
++/// credentials or raw request payloads to `mod_settings.json`.
++pub(in crate::game) fn dispatch_action(raw_json: &str) {
++    if !accounts::in_game() {
++        return;
++    }
++    let Ok(action) = serde_json::from_str::<BridgeActionRequest>(raw_json) else {
++        log::warn!("Starling account bridge: ignored malformed action request");
++        return;
++    };
++    match action {
++        BridgeActionRequest::Select {
++            key,
++            session_policy,
++        } => {
++            {
++                let mut p = pending();
++                p.policy = Some(session_policy);
++                p.target_key = Some(key.clone());
++            }
++            accounts::select(key);
++        }
++        BridgeActionRequest::AddOffline {
++            name,
++            select_now,
++            session_policy,
++        } => {
++            let trimmed = name.trim().to_owned();
++            if select_now {
++                {
++                    let mut p = pending();
++                    p.policy = Some(session_policy);
++                    p.target_key = Some(format!("offline:{trimmed}"));
++                }
++                accounts::add_offline(trimmed);
++            } else {
++                let prev_key = accounts::player_key();
++                accounts::add_offline(trimmed);
++                if let Some(prev) = prev_key {
++                    accounts::select(prev);
++                }
++            }
++        }
++        BridgeActionRequest::StartMicrosoft => {
++            accounts::sign_in();
++        }
++        BridgeActionRequest::StartEly {
++            username,
++            password,
++            totp,
++        } => {
++            accounts::sign_in_ely(username, password, totp.unwrap_or_default());
++        }
++        BridgeActionRequest::Remove { key } => {
++            accounts::remove(key);
++        }
++        BridgeActionRequest::Cancel => {
++            pending().policy = None;
++            accounts::cancel();
++        }
++        BridgeActionRequest::OpenBrowser { url } => {
++            if allowed_verification_url(&url) {
++                let _ = horizon_client::platform::open_link(&url);
++            }
++        }
++    }
++}
++
++impl Game<'_> {
++    /// Completes any pending world/server disconnect or reconnect once an async
++    /// `horizon_client::accounts` profile switch finishes refreshing its session.
++    pub(in crate::game) fn account_bridge_step(&mut self) -> horizon_client::Result<()> {
++        let policy = {
++            let mut p = pending();
++            let Some(policy) = p.policy else {
++                return Ok(());
++            };
++            match accounts::state() {
++                State::Resuming | State::Starting | State::Progress(_) | State::Code { .. } => {
++                    return Ok(());
++                }
++                State::Failed(_) => {
++                    p.policy = None;
++                    p.target_key = None;
++                    return Ok(());
++                }
++                State::SignedIn(_) | State::OfflineProfile(_) | State::Offline => {
++                    if let Some(expected) = &p.target_key
++                        && accounts::player_key().as_ref() != Some(expected)
++                    {
++                        p.policy = None;
++                        p.target_key = None;
++                        return Ok(());
++                    }
++                    p.policy = None;
++                    p.target_key = None;
++                    policy
++                }
++            }
++        };
++
++        let in_world = self.remote.is_some() || self.integrated.is_some();
++        if !in_world {
++            return Ok(());
++        }
++
++        let reconnect_target = match policy {
++            SessionTransitionPolicy::ReconnectIfRemote if self.integrated.is_none() => self
++                .server_address()
++                .map(|addr| (addr.to_owned(), self.server_is_lan())),
++            _ => None,
++        };
++
++        self.leave_server(None)?;
++        if let Some((address, lan)) = reconnect_target {
++            let player_name = self.options.player_name();
++            self.connect_server_with_options(
++                &address,
++                &player_name,
++                None,
++                lan,
++                self.realm_session,
++            )?;
++        }
++        Ok(())
++    }
++}
