@@ -11,8 +11,13 @@ use crate::theme::{
     COLOR_SATURATION_DEFAULT, FONT_HEIGHT, PANEL_BG_RGB, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY,
     draw_panel, draw_pill_button, draw_slider, draw_toggle_switch, rect_contains, with_opacity,
 };
-use mod_api::{ClientHost, ConfigPath, DrawContext, Host, Registrar, SettingSpec};
+use mod_api::{
+    ClientHost, ConfigKind, ConfigSpec, DrawContext, Host, Registrar, SettingKey, SettingSpec,
+    SettingValue,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
 
 pub const MOD_ID: &str = "pvpling";
 pub const CONFIG_FILE_PATH: &str = "pvpling/config.json";
@@ -144,32 +149,26 @@ impl PvpLingConfig {
     }
 
     pub fn load_from_host(host: &dyn Host) -> Self {
-        let Ok(path) = ConfigPath::new(CONFIG_FILE_PATH) else {
-            return Self::default();
-        };
-        let files = host.config_files();
-        match files.stat(&path) {
-            Ok(Some(_)) => match files.read(&path) {
-                Ok(bytes) => Self::from_json_lossy(&bytes),
-                Err(err) => {
-                    log::warn!("PvPLing: failed reading {CONFIG_FILE_PATH}: {err}");
-                    Self::default()
-                }
-            },
-            Ok(None) => Self::default(),
+        let path = host.config_dir().join(CONFIG_FILE_PATH);
+        match fs::read(&path) {
+            Ok(bytes) => Self::from_json_lossy(&bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(err) => {
-                log::warn!("PvPLing: failed statting {CONFIG_FILE_PATH}: {err}");
+                log::warn!("PvPLing: failed reading {}: {err}", path.display());
                 Self::default()
             }
         }
     }
 
     pub fn save_to_host(&self, host: &dyn Host) -> Result<(), String> {
-        let path = ConfigPath::new(CONFIG_FILE_PATH).map_err(|e| e.to_string())?;
+        let path = host.config_dir().join(CONFIG_FILE_PATH);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         let bytes = self.to_json_pretty()?;
-        host.config_files()
-            .write(&path, &bytes)
-            .map_err(|e| e.to_string())
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &path).map_err(|e| e.to_string())
     }
 
     pub fn reset_hud_positions(&mut self) {
@@ -178,167 +177,53 @@ impl PvpLingConfig {
     }
 
     /// Applies an external `SettingChangedEvent` from Starling's Options > Mods screen.
-    pub fn apply_host_setting_key(&mut self, host: &dyn ClientHost, key: &str) -> bool {
-        match key {
-            SET_ENABLED => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.enabled = v;
+    pub fn apply_setting_value(&mut self, key: &str, value: SettingValue) -> bool {
+        match (key, value) {
+            (SET_ENABLED, SettingValue::Toggle(v)) => self.enabled = v,
+            (SET_ARMOR_ENABLED, SettingValue::Toggle(v)) => self.armor.enabled = v,
+            (SET_ARMOR_LAYOUT, SettingValue::Choice(idx)) => {
+                self.armor.layout = if idx == 1 {
+                    ArmorLayout::Horizontal
                 } else {
-                    return false;
+                    ArmorLayout::Vertical
+                };
+            }
+            (SET_ARMOR_HIDE_EMPTY, SettingValue::Toggle(v)) => self.armor.hide_empty_slots = v,
+            (SET_ARMOR_SHOW_PERCENT, SettingValue::Toggle(v)) => self.armor.show_percent = v,
+            (SET_ARMOR_SHOW_BAR, SettingValue::Toggle(v)) => self.armor.show_bar = v,
+            (SET_ARMOR_LOW_THRESHOLD, SettingValue::Range(v)) => {
+                self.armor.low_threshold_pct = (v as f32).clamp(1.0, 50.0);
+            }
+            (SET_SAT_ENABLED, SettingValue::Toggle(v)) => self.saturation.enabled = v,
+            (SET_SAT_PREVIEW, SettingValue::Toggle(v)) => self.saturation.show_food_preview = v,
+            (SET_SAT_EXHAUSTION, SettingValue::Toggle(v)) => {
+                self.saturation.show_exhaustion_bar = v;
+            }
+            (SET_SAT_NUMERIC, SettingValue::Toggle(v)) => {
+                self.saturation.show_numeric_saturation = v;
+            }
+            (SET_SAT_TOOLTIP, SettingValue::Toggle(v)) => self.saturation.show_item_tooltip = v,
+            (SET_SAT_COLOR, SettingValue::Color(rgb)) => {
+                self.saturation.highlight_rgb = rgb & 0x00FF_FFFF;
+            }
+            (SET_EFFECTS_ENABLED, SettingValue::Toggle(v)) => self.effects.enabled = v,
+            (SET_EFFECTS_COMPACT, SettingValue::Toggle(v)) => self.effects.compact = v,
+            (SET_EFFECTS_HIDE_VANILLA, SettingValue::Toggle(v)) => {
+                self.effects.hide_vanilla_effects = v;
+            }
+            (SET_EFFECTS_SHOW_BAR, SettingValue::Toggle(v)) => {
+                self.effects.show_progress_bar = v;
+            }
+            (SET_EFFECTS_SORT, SettingValue::Choice(idx)) => {
+                if let Some(&mode) = EffectSortMode::ALL.get(idx) {
+                    self.effects.sort_mode = mode;
                 }
             }
-            SET_ARMOR_ENABLED => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.armor.enabled = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_ARMOR_LAYOUT => {
-                if let Some(idx) = host.setting_choice(key) {
-                    self.armor.layout = if idx == 1 {
-                        ArmorLayout::Horizontal
-                    } else {
-                        ArmorLayout::Vertical
-                    };
-                } else {
-                    return false;
-                }
-            }
-            SET_ARMOR_HIDE_EMPTY => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.armor.hide_empty_slots = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_ARMOR_SHOW_PERCENT => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.armor.show_percent = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_ARMOR_SHOW_BAR => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.armor.show_bar = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_ARMOR_LOW_THRESHOLD => {
-                if let Some(v) = host.setting_f64(key) {
-                    self.armor.low_threshold_pct = (v as f32).clamp(1.0, 50.0);
-                } else {
-                    return false;
-                }
-            }
-            SET_SAT_ENABLED => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.saturation.enabled = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_SAT_PREVIEW => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.saturation.show_food_preview = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_SAT_EXHAUSTION => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.saturation.show_exhaustion_bar = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_SAT_NUMERIC => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.saturation.show_numeric_saturation = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_SAT_TOOLTIP => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.saturation.show_item_tooltip = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_SAT_COLOR => {
-                if let Some(rgb) = host.setting_color(key) {
-                    self.saturation.highlight_rgb = rgb & 0x00FF_FFFF;
-                } else {
-                    return false;
-                }
-            }
-            SET_EFFECTS_ENABLED => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.effects.enabled = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_EFFECTS_COMPACT => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.effects.compact = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_EFFECTS_HIDE_VANILLA => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.effects.hide_vanilla_effects = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_EFFECTS_SHOW_BAR => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.effects.show_progress_bar = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_EFFECTS_SORT => {
-                if let Some(idx) = host.setting_choice(key) {
-                    if let Some(&mode) = EffectSortMode::ALL.get(idx as usize) {
-                        self.effects.sort_mode = mode;
-                    }
-                } else {
-                    return false;
-                }
-            }
-            SET_PAUSE_BTN => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.general.show_pause_button = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_TITLE_BTN => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.general.show_title_button = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_HUD_PILL => {
-                if let Some(v) = host.setting_bool(key) {
-                    self.general.show_hud_touch_pill = v;
-                } else {
-                    return false;
-                }
-            }
-            SET_SAFE_MARGIN => {
-                if let Some(v) = host.setting_f64(key) {
-                    self.general.safe_margin_px = (v as f32).clamp(0.0, 32.0);
-                } else {
-                    return false;
-                }
+            (SET_PAUSE_BTN, SettingValue::Toggle(v)) => self.general.show_pause_button = v,
+            (SET_TITLE_BTN, SettingValue::Toggle(v)) => self.general.show_title_button = v,
+            (SET_HUD_PILL, SettingValue::Toggle(v)) => self.general.show_hud_touch_pill = v,
+            (SET_SAFE_MARGIN, SettingValue::Range(v)) => {
+                self.general.safe_margin_px = (v as f32).clamp(0.0, 32.0);
             }
             _ => return false,
         }
@@ -346,98 +231,101 @@ impl PvpLingConfig {
         true
     }
 
-    /// Synchronizes `PvpLingConfig` values into Starling's host setting store (`ConfigHost::set_setting`),
-    /// which writes raw values without re-firing `setting_changed`.
-    pub fn sync_to_host_settings(&self, host: &dyn ClientHost) {
-        let bool_str = |b: bool| if b { "true" } else { "false" };
-        host.set_setting(MOD_ID, SET_ENABLED, bool_str(self.enabled));
-        host.set_setting(MOD_ID, SET_ARMOR_ENABLED, bool_str(self.armor.enabled));
-        host.set_setting(
-            MOD_ID,
+    /// Synchronizes `PvpLingConfig` values into Starling's owner-bound `SettingKey` store.
+    pub fn sync_to_host_settings(
+        &self,
+        host: &mut dyn ClientHost,
+        registered: &RegisteredSettings,
+    ) {
+        let mut put = |name: &str, val: SettingValue| {
+            if let Some(&k) = registered.keys.get(name)
+                && host.setting(k).ok() != Some(val)
+            {
+                let _ = host.set_setting(k, val);
+            }
+        };
+        put(SET_ENABLED, SettingValue::Toggle(self.enabled));
+        put(SET_ARMOR_ENABLED, SettingValue::Toggle(self.armor.enabled));
+        put(
             SET_ARMOR_LAYOUT,
-            match self.armor.layout {
-                ArmorLayout::Vertical => "0",
-                ArmorLayout::Horizontal => "1",
-            },
+            SettingValue::Choice(match self.armor.layout {
+                ArmorLayout::Vertical => 0,
+                ArmorLayout::Horizontal => 1,
+            }),
         );
-        host.set_setting(
-            MOD_ID,
+        put(
             SET_ARMOR_HIDE_EMPTY,
-            bool_str(self.armor.hide_empty_slots),
+            SettingValue::Toggle(self.armor.hide_empty_slots),
         );
-        host.set_setting(
-            MOD_ID,
+        put(
             SET_ARMOR_SHOW_PERCENT,
-            bool_str(self.armor.show_percent),
+            SettingValue::Toggle(self.armor.show_percent),
         );
-        host.set_setting(MOD_ID, SET_ARMOR_SHOW_BAR, bool_str(self.armor.show_bar));
-        host.set_setting(
-            MOD_ID,
+        put(SET_ARMOR_SHOW_BAR, SettingValue::Toggle(self.armor.show_bar));
+        put(
             SET_ARMOR_LOW_THRESHOLD,
-            &format!("{}", self.armor.low_threshold_pct.round() as i32),
+            SettingValue::Range(f64::from(self.armor.low_threshold_pct.round())),
         );
-        host.set_setting(MOD_ID, SET_SAT_ENABLED, bool_str(self.saturation.enabled));
-        host.set_setting(
-            MOD_ID,
+        put(
+            SET_SAT_ENABLED,
+            SettingValue::Toggle(self.saturation.enabled),
+        );
+        put(
             SET_SAT_PREVIEW,
-            bool_str(self.saturation.show_food_preview),
+            SettingValue::Toggle(self.saturation.show_food_preview),
         );
-        host.set_setting(
-            MOD_ID,
+        put(
             SET_SAT_EXHAUSTION,
-            bool_str(self.saturation.show_exhaustion_bar),
+            SettingValue::Toggle(self.saturation.show_exhaustion_bar),
         );
-        host.set_setting(
-            MOD_ID,
+        put(
             SET_SAT_NUMERIC,
-            bool_str(self.saturation.show_numeric_saturation),
+            SettingValue::Toggle(self.saturation.show_numeric_saturation),
         );
-        host.set_setting(
-            MOD_ID,
+        put(
             SET_SAT_TOOLTIP,
-            bool_str(self.saturation.show_item_tooltip),
+            SettingValue::Toggle(self.saturation.show_item_tooltip),
         );
-        host.set_setting(
-            MOD_ID,
+        put(
             SET_SAT_COLOR,
-            &format!("#{:06X}", self.saturation.highlight_rgb & 0x00FF_FFFF),
+            SettingValue::Color(self.saturation.highlight_rgb & 0x00FF_FFFF),
         );
-        host.set_setting(MOD_ID, SET_EFFECTS_ENABLED, bool_str(self.effects.enabled));
-        host.set_setting(MOD_ID, SET_EFFECTS_COMPACT, bool_str(self.effects.compact));
-        host.set_setting(
-            MOD_ID,
+        put(
+            SET_EFFECTS_ENABLED,
+            SettingValue::Toggle(self.effects.enabled),
+        );
+        put(
+            SET_EFFECTS_COMPACT,
+            SettingValue::Toggle(self.effects.compact),
+        );
+        put(
             SET_EFFECTS_HIDE_VANILLA,
-            bool_str(self.effects.hide_vanilla_effects),
+            SettingValue::Toggle(self.effects.hide_vanilla_effects),
         );
-        host.set_setting(
-            MOD_ID,
+        put(
             SET_EFFECTS_SHOW_BAR,
-            bool_str(self.effects.show_progress_bar),
+            SettingValue::Toggle(self.effects.show_progress_bar),
         );
         let sort_idx = EffectSortMode::ALL
             .iter()
             .position(|&m| m == self.effects.sort_mode)
             .unwrap_or(0);
-        host.set_setting(MOD_ID, SET_EFFECTS_SORT, &sort_idx.to_string());
-        host.set_setting(
-            MOD_ID,
+        put(SET_EFFECTS_SORT, SettingValue::Choice(sort_idx));
+        put(
             SET_PAUSE_BTN,
-            bool_str(self.general.show_pause_button),
+            SettingValue::Toggle(self.general.show_pause_button),
         );
-        host.set_setting(
-            MOD_ID,
+        put(
             SET_TITLE_BTN,
-            bool_str(self.general.show_title_button),
+            SettingValue::Toggle(self.general.show_title_button),
         );
-        host.set_setting(
-            MOD_ID,
+        put(
             SET_HUD_PILL,
-            bool_str(self.general.show_hud_touch_pill),
+            SettingValue::Toggle(self.general.show_hud_touch_pill),
         );
-        host.set_setting(
-            MOD_ID,
+        put(
             SET_SAFE_MARGIN,
-            &format!("{}", self.general.safe_margin_px.round() as i32),
+            SettingValue::Range(f64::from(self.general.safe_margin_px.round())),
         );
     }
 }
@@ -551,10 +439,40 @@ pub fn build_setting_specs() -> Vec<SettingSpec> {
     ]
 }
 
-pub fn register_all_settings(registrar: &mut dyn Registrar) {
-    for spec in build_setting_specs() {
-        let _ = registrar.register_setting(spec);
+/// Owner-bound `SettingKey` handles minted during `Hooks::register`.
+#[derive(Clone, Default)]
+pub struct RegisteredSettings {
+    pub keys: HashMap<String, SettingKey>,
+}
+
+pub fn register_all_settings(registrar: &mut dyn Registrar) -> RegisteredSettings {
+    if let Ok(default_bytes) = PvpLingConfig::default().to_json_pretty()
+        && let Ok(default_text) = String::from_utf8(default_bytes)
+    {
+        let _ = registrar.register_config(
+            ConfigSpec::new(ConfigKind::Client, default_text).file(CONFIG_FILE_PATH),
+            None,
+        );
     }
+
+    let mut out = RegisteredSettings::default();
+    for spec in build_setting_specs() {
+        let key_name = spec.key.clone();
+        let category = if key_name.starts_with("armor_") {
+            "Armor HUD"
+        } else if key_name.starts_with("saturation_") {
+            "Saturation"
+        } else if key_name.starts_with("effects_") {
+            "Effects HUD"
+        } else {
+            "General"
+        };
+        if let Ok(handle) = registrar.register_setting(spec) {
+            let _ = registrar.categorize_setting(&key_name, category);
+            out.keys.insert(key_name, handle);
+        }
+    }
+    out
 }
 
 // ----- Dedicated Touchscreen PvPLing Menu UI ---------------------------------

@@ -4,42 +4,41 @@
 
 | Component | Target Version / Pin |
 |---|---|
-| **Client** | [Starling](https://github.com/starling-client/starling) `v0.9.0` (Android & Desktop) |
+| **Client** | [Starling](https://github.com/starling-client/starling) `0.9.0-preview.819c05ad2e` (`preview-2026.11.28.2`, Android & Desktop) |
 | **Minecraft Version** | Java Edition `26.3` |
-| **Mod API** | `horizon-mod-api` `0.2` (`api = "0.2"`, `side = "client"`) |
-| **Pinned `horizon` Commit** | `97dd36553a67cbd7af3038603464f7725b9efaa0` |
-| **Pinned `mixins` Commit** | `e59da9094f0c2fdda6c627fe9eff22dec6a906f0` |
-| **Sunrise Migration Ready** | Auto-adoptable by `starling-client/mod-builds` (`sunrise-mod.toml` / `.sunrise/sdk`) |
+| **Mod API** | `sunrise-mod-api` `0.2` (`api = "0.2"`, `side = "client"`) |
+| **Pinned `sunrise` Commit** | `819c05ad2e1cce11b2aadedd7e29c3d68b178b86` |
+| **Compile v2 Base** | `starling-client/mod-builds` release `mods-819c05ad2e1cce11b2aadedd7e29c3d68b178b86` |
 
 ---
 
-## 1. Packaging `pvpling.hmod` (Starling Compile v2 Source Package)
+## 1. Packaging `pvpling.smod` / `pvpling.hnmod` (Starling Compile v2 Source Package)
 
-Starling `v0.9.0` and `starling-client/mod-builds` distribute native mods as `.hmod` ZIP archives containing validated Rust source, manifest, localization assets, and icon, which Starling's Compile v2 toolchain compiles into signed per-ABI native libraries (`aarch64-linux-android`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`).
+Starling `0.9.0-preview.819c05ad2e` and `starling-client/mod-builds` distribute native mods as `.smod` (and `.hnmod`) ZIP archives containing validated Rust source, `sunrise-mod.toml`, localization assets, and `icon.png`, which Starling's Compile v2 service compiles into per-mod native shared libraries (`libpvpling.so` for `aarch64-linux-android`).
 
-Build and validate `pvpling.hmod` deterministically from the repository root:
+Build and validate `pvpling.smod` (and `pvpling.hnmod`) deterministically from the repository root:
 
 ```bash
-python3 scripts/package_hmod.py
+python3 scripts/package_mod.py --also-hnmod
 ```
 
-`scripts/package_hmod.py` enforces all `horizon-mod-package` whitelist rules:
-- Verifies `horizon-mod.toml` (`id = "pvpling"`, `api = "0.2"`, `game = "26.3"`, 40-char commit SHAs) and `Cargo.toml` (no `build.rs`, `[features]`, `[build-dependencies]`, or git dependencies).
-- Verifies `icon.png` (`128x128` 8-bit RGBA PNG, `<= 256 KiB`).
-- Packages only `horizon-mod.toml`, `Cargo.toml`, `icon.png`, `LICENSE`, `README.md`, `src/**`, and `assets/pvpling/**`.
+`scripts/package_mod.py` enforces all `sunrise-mod-package` and `mod_lib.py` rules:
+- Verifies `sunrise-mod.toml` (`id = "pvpling"`, `api = "0.2"`, `side = "client"`, `capabilities = ["registries"]`, `[native] game = "26.3"`, `sunrise = "819c05ad2e1cce11b2aadedd7e29c3d68b178b86"`, no `[native.*]` mixin tables).
+- Verifies `Cargo.toml` (no `build.rs`, `[features]`, `[build-dependencies]`, or git dependencies).
+- Verifies `icon.png` (`128x128` square 8-bit RGBA PNG, `<= 256 KiB`) and `assets/pvpling/lang/en_us.json`.
 
 ---
 
-## 2. Local Development & Compilation Against the Starling SDK
+## 2. Local Development & Compilation Against the Starling Sunrise SDK
 
-1. Clone Starling at the pinned commit and populate `.horizon/sdk/api/crates`:
+1. Clone Starling at the exact commit and link `.sunrise/sdk/api/crates`:
 
 ```bash
 git clone https://github.com/starling-client/starling.git ../starling
-git -C ../starling checkout 97dd36553a67cbd7af3038603464f7725b9efaa0
+git -C ../starling checkout 819c05ad2e1cce11b2aadedd7e29c3d68b178b86
 
-mkdir -p .horizon/sdk/api
-ln -sfn "$(realpath ../starling/crates)" .horizon/sdk/api/crates
+mkdir -p .sunrise/sdk/api
+ln -sfn "$(realpath ../starling/crates)" .sunrise/sdk/api/crates
 ```
 
 2. Check, lint, and test:
@@ -49,26 +48,24 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-3. Cross-compiling the `cdylib` for Android ARM64 (`aarch64-linux-android`) with Starling's NDK toolchain (when building outside Starling's automatic `.hmod` compiler):
-
-```bash
-rustup target add aarch64-linux-android
-# With Android NDK r27+ clang configured in CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:
-cargo build --release --target aarch64-linux-android
-```
-
 ---
 
-## 3. Installing on Android (Starling Client)
+## 3. Installing on Android (`Starling 0.9.0-preview.819c05ad2e`)
 
-1. Build or download `pvpling.hmod` (or import via Starling's in-app **Mods** browser / file importer).
-2. On Android, copy `pvpling.hmod` into your Starling instance `mods/` directory:
-   - Shared Starling folder (if enabled): `/storage/emulated/0/Starling/mods/pvpling.hmod`
-   - Or use **Title Screen -> Mods -> Import `.hmod`** directly inside Starling, which invokes Android's Storage Access Framework picker (`imports.rs`) and compiles/loads the mod automatically.
-3. Launch a world or server:
-   - **Touchscreen Access**: Tap the **PvPLing** button in the top-left corner of the **Pause Menu** or **Title Screen** (or enable the optional **HUD Touch Pill** under **PvPLing -> General** for 1-tap access without pausing).
+1. Copy or download **`pvpling.smod`** (or **`pvpling.hnmod`**) to your Android device.
+2. Add the package to Starling's **`sunrise-native-mods/`** folder using **one** of these two methods:
+   - **Method A — Android "Open with Starling" (Easiest)**:
+     Open `pvpling.smod` from your Android Files / Downloads app and pick **Starling**. Starling's `import.rs` verifies `sunrise-mod.toml` via `Bundle::read`, copies the package into `sunrise-native-mods/pvpling.hnmod`, and shows:
+     `Native mod "pvpling" added: compile it in Options > Mods`.
+   - **Method B — Starling Launcher File Manager**:
+     Open Starling -> **`Installed`** -> **`File Manager`** -> open the **`sunrise-native-mods`** folder -> tap **`Import Here`** -> select **`pvpling.smod`** (or **`pvpling.hnmod`**).
+     *(Important: Do **not** use `Installed -> Library -> + Import` on the main library screen — that button writes content-only mods into `sunrise-mods/`, whereas `Options -> Mods -> Compile` reads native mods from `sunrise-native-mods/`.)*
+3. Launch the game (**Play**), open **Options -> Mods**, confirm **PvPLing** is toggled **On**, and tap **Compile** at the top of the Mods screen.
+4. Once Starling downloads and verifies the compiled native build, **restart Starling**.
+5. Accessing PvPLing in-game:
+   - **Touchscreen**: Tap the **PvPLing** button in the top-left corner of the **Pause Menu** or **Title Screen**, open **Options -> Mods -> PvPLing -> Configure**, or enable the floating **HUD Touch Pill** under **PvPLing -> General**.
    - **Keyboard / Controller Keybinds** (*Options -> Controls -> PvPLing*):
      - `Right Shift` — Open PvPLing Settings & Account Switcher
      - `H` — Open Drag-and-Drop HUD Layout Editor
      - `O` — Open In-Game Account Switcher directly
-4. *(Optional)* For full live account switching (Microsoft Device Code, Ely.by, Offline profiles, and 1-tap server reconnect), build Starling with `patches/starling-account-bridge.patch` as documented in [`docs/UPSTREAM_INTEGRATION.md`](UPSTREAM_INTEGRATION.md).
+6. *(Optional)* For full live account switching (Microsoft Device Code, Ely.by, Offline profiles, and 1-tap server reconnect), build Starling with `patches/starling-account-bridge.patch` as documented in [`docs/UPSTREAM_INTEGRATION.md`](UPSTREAM_INTEGRATION.md).

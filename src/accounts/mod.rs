@@ -1,11 +1,11 @@
 //! Module 4: In-Game Account Switcher — touchscreen UI and zero-token host bridge
-//! for Starling's Android account manager (`crates/starling-account` + `horizon_client::accounts`).
+//! for Starling's Android account manager (`crates/starling-account` + `sunrise_client::accounts`).
 //!
 //! Security & Architectural Guarantees:
 //! - Never stores access tokens, refresh tokens, passwords, or Keystore blobs in mod config or logs.
 //! - Uses `ZeroizingSecret` for transient Ely.by password/2FA entry, overwriting bytes on clear/drop.
-//! - Delegates all profile persistence and token sealing to Starling's `horizon_client::accounts`.
-//! - Detects unpatched stock `mod_api` v0.2 hosts honestly and degrades cleanly to read-only
+//! - Delegates all profile persistence and token sealing to Starling's `sunrise_client::accounts`.
+//! - Detects unpatched stock `sunrise-mod-api` v0.2 hosts honestly and degrades cleanly to read-only
 //!   session inspection without faking account switches.
 
 use crate::theme::{
@@ -13,18 +13,20 @@ use crate::theme::{
     COLOR_WARNING, FONT_HEIGHT, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, draw_centered_text,
     draw_panel, draw_pill_button, rect_contains, with_opacity,
 };
-use mod_api::client::widgets::{Outcome, TextField, WidgetId, Widgets};
+use mod_api::client::widgets::{EditKey, TextEdit, char_len};
 use mod_api::{
-    ClientHost, DrawContext, GuiEntity, GuiEntityLook, GuiEntityView, Identifier, PlayerRef,
+    ClientHost, ClientModifiers, DrawContext, GuiEntity, GuiEntityLook, GuiEntityView, Identifier,
+    PlayerRef,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::fs;
 use std::ptr;
 
 pub const OWNER_MOD_ID: &str = "pvpling";
-/// Reserved owner-checked host bridge keys (never persisted to `mod_settings.json` on patched Starling).
-pub const BRIDGE_STATUS_KEY: &str = "__starling_account_status";
-pub const BRIDGE_ACTION_KEY: &str = "__starling_account_action";
+/// Ephemeral zero-token host bridge files inside `host.config_dir()` (consumed & removed by patched Starling).
+pub const BRIDGE_STATUS_FILE: &str = ".starling-account-status.json";
+pub const BRIDGE_ACTION_FILE: &str = ".starling-account-action.json";
 pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
 
 // ----- Zeroizing Transient Secret --------------------------------------------
@@ -403,6 +405,14 @@ pub enum AccountSubView {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusedField {
+    OfflineName,
+    ElyUser,
+    ElyPass,
+    ElyTotp,
+}
+
 #[derive(Clone, Debug)]
 enum AccountHit {
     SubView(AccountSubView),
@@ -413,6 +423,7 @@ enum AccountHit {
     AskRemove { key: String, name: String },
     ConfirmRemoveNow(String),
     ToggleShowPassword,
+    PasteField(FocusedField),
     SubmitOffline,
     StartMicrosoftFlow,
     CopyDeviceCode(String),
@@ -421,21 +432,25 @@ enum AccountHit {
     SubmitElyBy,
 }
 
-/// Interactive state for the Account Switcher panel, backed by `Widgets` (`TextField`)
-/// so tapping inputs on Android raises Starling's native soft keyboard (IME).
+/// Interactive state for the Account Switcher panel, backed by Sunrise's `TextEdit`
+/// editing core plus touch focus, clipboard paste pills, and zeroized secret buffers.
 pub struct AccountSwitcherUi {
     pub availability: BridgeAvailability,
     pub status: BridgeStatusPayload,
     pub sub_view: AccountSubView,
     pub feedback_banner: Option<(String, bool)>,
 
-    offline_widgets: Widgets,
-    offline_name_id: WidgetId,
+    focused_field: Option<FocusedField>,
+    offline_name: TextEdit,
+    offline_rect: [f32; 4],
 
-    ely_widgets: Widgets,
-    ely_user_id: WidgetId,
-    ely_pass_id: WidgetId,
-    ely_totp_id: WidgetId,
+    ely_user: TextEdit,
+    ely_pass_edit: TextEdit,
+    ely_totp_edit: TextEdit,
+    ely_user_rect: [f32; 4],
+    ely_pass_rect: [f32; 4],
+    ely_totp_rect: [f32; 4],
+
     /// Authoritative secret buffers overwritten with volatile zeros on submit/close/drop.
     ely_password: ZeroizingSecret,
     ely_totp: ZeroizingSecret,
@@ -446,39 +461,20 @@ pub struct AccountSwitcherUi {
 
 impl Default for AccountSwitcherUi {
     fn default() -> Self {
-        let mut offline_widgets = Widgets::new();
-        let mut offline_tf = TextField::new([0.0, 0.0, 160.0, 20.0], 16);
-        offline_tf.suggestion = Some("Offline username (1-16 chars)".to_owned());
-        offline_tf.message = "Offline username".to_owned();
-        let offline_name_id = offline_widgets.add_text_field(offline_tf);
-
-        let mut ely_widgets = Widgets::new();
-        let mut u_tf = TextField::new([0.0, 0.0, 160.0, 20.0], 128);
-        u_tf.suggestion = Some("Ely.by username or email".to_owned());
-        u_tf.message = "Ely.by username".to_owned();
-        let ely_user_id = ely_widgets.add_text_field(u_tf);
-
-        let mut p_tf = TextField::new([0.0, 0.0, 120.0, 20.0], 256);
-        p_tf.suggestion = Some("Password".to_owned());
-        p_tf.message = "Ely.by password".to_owned();
-        let ely_pass_id = ely_widgets.add_text_field(p_tf);
-
-        let mut t_tf = TextField::new([0.0, 0.0, 160.0, 20.0], 12);
-        t_tf.suggestion = Some("2FA code (optional)".to_owned());
-        t_tf.message = "2FA code".to_owned();
-        let ely_totp_id = ely_widgets.add_text_field(t_tf);
-
         Self {
             availability: BridgeAvailability::UnavailableOnStockHost,
             status: BridgeStatusPayload::default(),
             sub_view: AccountSubView::Overview,
             feedback_banner: None,
-            offline_widgets,
-            offline_name_id,
-            ely_widgets,
-            ely_user_id,
-            ely_pass_id,
-            ely_totp_id,
+            focused_field: None,
+            offline_name: TextEdit::new(16),
+            offline_rect: [0.0; 4],
+            ely_user: TextEdit::new(128),
+            ely_pass_edit: TextEdit::new(256),
+            ely_totp_edit: TextEdit::new(12),
+            ely_user_rect: [0.0; 4],
+            ely_pass_rect: [0.0; 4],
+            ely_totp_rect: [0.0; 4],
             ely_password: ZeroizingSecret::new(),
             ely_totp: ZeroizingSecret::new(),
             show_password: false,
@@ -487,41 +483,72 @@ impl Default for AccountSwitcherUi {
     }
 }
 
+fn zeroize_text_edit(edit: &mut TextEdit) {
+    unsafe {
+        for b in edit.value.as_bytes_mut() {
+            ptr::write_volatile(b, 0);
+        }
+    }
+    edit.set_value("");
+}
+
+fn draw_touch_text_edit(
+    draw: &mut dyn DrawContext,
+    rect: [f32; 4],
+    display_text: &str,
+    placeholder: &str,
+    focused: bool,
+    cursor_chars: usize,
+    millis: u64,
+) {
+    let border = if focused { ACCENT_CYAN } else { BORDER_SUBTLE };
+    draw_panel(draw, rect, 0xCC09_0D16, border);
+
+    let text_x = rect[0] + 6.0;
+    let text_y = rect[1] + ((rect[3] - FONT_HEIGHT) * 0.5).floor();
+    if display_text.is_empty() && !focused {
+        draw.text(placeholder, [text_x, text_y], TEXT_DIM, false);
+        return;
+    }
+
+    let max_text_w = (rect[2] - 12.0).max(20.0);
+    let mut visible = display_text;
+    while !visible.is_empty() && draw.text_width(visible) > max_text_w {
+        let mut chars = visible.chars();
+        let _ = chars.next();
+        visible = chars.as_str();
+    }
+    draw.text(visible, [text_x, text_y], TEXT_PRIMARY, true);
+
+    if focused && (millis / 500).is_multiple_of(2) {
+        let prefix: String = display_text.chars().take(cursor_chars).collect();
+        let caret_dx = draw.text_width(&prefix).min(max_text_w);
+        draw.fill(
+            [text_x + caret_dx, text_y - 1.0, 1.0, FONT_HEIGHT + 2.0],
+            ACCENT_CYAN,
+        );
+    }
+}
+
 impl AccountSwitcherUi {
     /// Clears all transient credential inputs and volatile-zeroizes secrets when leaving the menu.
     pub fn scrub_secrets(&mut self) {
         self.ely_password.zeroize();
         self.ely_totp.zeroize();
-        if let Some(tf) = self.ely_widgets.text_field_mut(self.ely_pass_id) {
-            unsafe {
-                for b in tf.edit.value.as_bytes_mut() {
-                    ptr::write_volatile(b, 0);
-                }
-            }
-            tf.set_value("");
-            tf.suggestion = Some("Password".to_owned());
-        }
-        if let Some(tf) = self.ely_widgets.text_field_mut(self.ely_totp_id) {
-            unsafe {
-                for b in tf.edit.value.as_bytes_mut() {
-                    ptr::write_volatile(b, 0);
-                }
-            }
-            tf.set_value("");
-            tf.suggestion = Some("2FA code (optional)".to_owned());
-        }
+        zeroize_text_edit(&mut self.ely_pass_edit);
+        zeroize_text_edit(&mut self.ely_totp_edit);
         self.show_password = false;
     }
 
-    pub fn clear_focus(&mut self, host: &dyn ClientHost) {
-        self.offline_widgets.set_focus(host, None);
-        self.ely_widgets.set_focus(host, None);
+    pub fn clear_focus(&mut self, _host: &dyn ClientHost) {
+        self.focused_field = None;
     }
 
-    /// Polls `__starling_account_status` from the host without blocking.
+    /// Polls `.starling-account-status.json` from `host.config_dir()` without blocking.
     pub fn poll_host(&mut self, host: &dyn ClientHost) {
-        match host.setting(OWNER_MOD_ID, BRIDGE_STATUS_KEY) {
-            Some(raw) if !raw.is_empty() => {
+        let status_path = host.config_dir().join(BRIDGE_STATUS_FILE);
+        match fs::read_to_string(&status_path) {
+            Ok(raw) if !raw.trim().is_empty() => {
                 match serde_json::from_str::<BridgeStatusPayload>(&raw) {
                     Ok(parsed) => {
                         self.availability = BridgeAvailability::Connected;
@@ -570,63 +597,119 @@ impl AccountSwitcherUi {
         let Ok(mut json) = serde_json::to_string(action) else {
             return false;
         };
-        host.set_setting(OWNER_MOD_ID, BRIDGE_ACTION_KEY, &json);
+        let dir = host.config_dir();
+        let _ = fs::create_dir_all(dir);
+        let tmp_path = dir.join(".starling-account-action.json.tmp");
+        let dst_path = dir.join(BRIDGE_ACTION_FILE);
+        let write_ok = fs::write(&tmp_path, json.as_bytes())
+            .and_then(|()| fs::rename(&tmp_path, &dst_path))
+            .is_ok();
         // Zeroize serialized JSON buffer in case `action` carried an Ely.by password
         unsafe {
             for b in json.as_bytes_mut() {
                 ptr::write_volatile(b, 0);
             }
         }
+        if !write_ok {
+            self.feedback_banner = Some((
+                "Failed writing bridge request to config directory.".to_owned(),
+                true,
+            ));
+            return false;
+        }
         self.poll_host(host);
         true
     }
 
     pub fn has_focused_input(&self) -> bool {
-        match self.sub_view {
-            AccountSubView::AddOffline => self.offline_widgets.focused().is_some(),
-            AccountSubView::AddElyBy => self.ely_widgets.focused().is_some(),
-            _ => false,
-        }
+        matches!(
+            (&self.sub_view, self.focused_field),
+            (AccountSubView::AddOffline, Some(FocusedField::OfflineName))
+                | (
+                    AccountSubView::AddElyBy,
+                    Some(FocusedField::ElyUser | FocusedField::ElyPass | FocusedField::ElyTotp),
+                )
+        )
     }
 
     pub fn handle_mouse_pressed(
         &mut self,
-        host: &dyn ClientHost,
+        _host: &dyn ClientHost,
         at: [f32; 2],
         button: i32,
-        modifiers: u32,
+        _modifiers: u32,
     ) -> bool {
+        if button != 0 {
+            return false;
+        }
         match self.sub_view {
-            AccountSubView::AddOffline => self
-                .offline_widgets
-                .mouse_pressed(host, at, button, modifiers)
-                .handled(),
-            AccountSubView::AddElyBy => self
-                .ely_widgets
-                .mouse_pressed(host, at, button, modifiers)
-                .handled(),
+            AccountSubView::AddOffline => {
+                if rect_contains(self.offline_rect, at) {
+                    self.focused_field = Some(FocusedField::OfflineName);
+                    self.offline_name.move_cursor_to_end(false);
+                    return true;
+                }
+                self.focused_field = None;
+                false
+            }
+            AccountSubView::AddElyBy => {
+                if rect_contains(self.ely_user_rect, at) {
+                    self.focused_field = Some(FocusedField::ElyUser);
+                    self.ely_user.move_cursor_to_end(false);
+                    return true;
+                }
+                if rect_contains(self.ely_pass_rect, at) {
+                    self.focused_field = Some(FocusedField::ElyPass);
+                    self.ely_pass_edit.move_cursor_to_end(false);
+                    return true;
+                }
+                if rect_contains(self.ely_totp_rect, at) {
+                    self.focused_field = Some(FocusedField::ElyTotp);
+                    self.ely_totp_edit.move_cursor_to_end(false);
+                    return true;
+                }
+                self.focused_field = None;
+                false
+            }
             _ => false,
         }
     }
 
     pub fn handle_mouse_dragged(
         &mut self,
-        host: &dyn ClientHost,
-        at: [f32; 2],
-        button: i32,
+        _host: &dyn ClientHost,
+        _at: [f32; 2],
+        _button: i32,
     ) -> bool {
-        match self.sub_view {
-            AccountSubView::AddOffline => {
-                self.offline_widgets.mouse_dragged(host, at, button).handled()
-            }
-            AccountSubView::AddElyBy => self.ely_widgets.mouse_dragged(host, at, button).handled(),
-            _ => false,
-        }
+        false
     }
 
-    pub fn handle_mouse_released(&mut self, button: i32) {
-        let _ = self.offline_widgets.mouse_released(button);
-        let _ = self.ely_widgets.mouse_released(button);
+    pub fn handle_mouse_released(&mut self, _button: i32) {}
+
+    fn paste_into_field(&mut self, field: FocusedField, text: &str) {
+        self.focused_field = Some(field);
+        match field {
+            FocusedField::OfflineName => {
+                let filtered: String = text
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                self.offline_name.insert_text(&filtered);
+            }
+            FocusedField::ElyUser => {
+                self.ely_user.insert_text(text.trim());
+            }
+            FocusedField::ElyPass => {
+                self.unmask_pass_for_edit();
+                self.ely_pass_edit.insert_text(text);
+                self.capture_and_remask_pass();
+            }
+            FocusedField::ElyTotp => {
+                let digits: String = text.chars().filter(char::is_ascii_alphanumeric).collect();
+                self.ely_totp_edit.insert_text(&digits);
+                self.ely_totp.set_str(&self.ely_totp_edit.value);
+            }
+        }
     }
 
     pub fn handle_key_press(
@@ -639,107 +722,136 @@ impl AccountSwitcherUi {
             self.clear_focus(host);
             return true;
         }
-        match self.sub_view {
-            AccountSubView::AddOffline => {
-                let out = self.offline_widgets.key_pressed(host, key, modifiers);
-                self.refresh_suggestions();
-                out.handled()
-            }
-            AccountSubView::AddElyBy => {
-                // Temporarily swap real password into `ely_pass_id` so cursor/backspace/paste work accurately,
-                // then immediately re-mask!
-                self.unmask_pass_widget_for_edit();
-                let out = self.ely_widgets.key_pressed(host, key, modifiers);
-                self.capture_and_remask_pass_widget();
-                self.refresh_suggestions();
-                out.handled()
-            }
-            _ => false,
+        let Some(focused) = self.focused_field else {
+            return false;
+        };
+        if !self.has_focused_input() {
+            return false;
         }
+
+        if key == "key.keyboard.tab" {
+            self.focused_field = match focused {
+                FocusedField::OfflineName => Some(FocusedField::OfflineName),
+                FocusedField::ElyUser => Some(FocusedField::ElyPass),
+                FocusedField::ElyPass => Some(FocusedField::ElyTotp),
+                FocusedField::ElyTotp => Some(FocusedField::ElyUser),
+            };
+            return true;
+        }
+
+        let mods = ClientModifiers::new(modifiers);
+        let ctrl = mods.control() || mods.super_key();
+        let shift = mods.shift();
+
+        if ctrl && key == "key.keyboard.v" {
+            if let Some(clip) = host.clipboard_text() {
+                self.paste_into_field(focused, &clip);
+            }
+            return true;
+        }
+        if ctrl && key == "key.keyboard.a" {
+            self.with_active_edit(focused, |ed| {
+                let _ = ed.key(EditKey::SelectAll, true, false);
+            });
+            return true;
+        }
+
+        let edit_key = match key {
+            "key.keyboard.backspace" => Some(EditKey::Backspace),
+            "key.keyboard.delete" => Some(EditKey::Delete),
+            "key.keyboard.left" => Some(EditKey::Left),
+            "key.keyboard.right" => Some(EditKey::Right),
+            "key.keyboard.home" => Some(EditKey::Home),
+            "key.keyboard.end" => Some(EditKey::End),
+            _ => None,
+        };
+        if let Some(ek) = edit_key {
+            self.with_active_edit(focused, |ed| {
+                let _ = ed.key(ek, ctrl, shift);
+            });
+            return true;
+        }
+        false
     }
 
-    pub fn handle_char(&mut self, ch: char, host: &dyn ClientHost) -> bool {
-        match self.sub_view {
-            AccountSubView::AddOffline => {
-                if self.offline_widgets.focused() == Some(self.offline_name_id)
-                    && !(ch.is_ascii_alphanumeric() || ch == '_')
-                {
-                    return true;
+    pub fn handle_char(&mut self, ch: char, _host: &dyn ClientHost) -> bool {
+        let Some(focused) = self.focused_field else {
+            return false;
+        };
+        if !self.has_focused_input() || ch.is_control() {
+            return false;
+        }
+        match focused {
+            FocusedField::OfflineName => {
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    let mut buf = [0u8; 4];
+                    self.offline_name.insert_text(ch.encode_utf8(&mut buf));
                 }
-                let out = self.offline_widgets.char_typed(host, ch);
-                self.refresh_suggestions();
-                out.handled()
+                true
             }
-            AccountSubView::AddElyBy => {
-                self.unmask_pass_widget_for_edit();
-                let out = self.ely_widgets.char_typed(host, ch);
-                self.capture_and_remask_pass_widget();
-                self.refresh_suggestions();
-                out == Outcome::Changed(self.ely_user_id)
-                    || out == Outcome::Changed(self.ely_pass_id)
-                    || out == Outcome::Changed(self.ely_totp_id)
-                    || out.handled()
+            FocusedField::ElyUser => {
+                let mut buf = [0u8; 4];
+                self.ely_user.insert_text(ch.encode_utf8(&mut buf));
+                true
             }
-            _ => false,
-        }
-    }
-
-    fn unmask_pass_widget_for_edit(&mut self) {
-        if !self.show_password
-            && let Some(tf) = self.ely_widgets.text_field_mut(self.ely_pass_id)
-        {
-            let cur = tf.edit.cursor;
-            let hi = tf.edit.highlight;
-            tf.edit.value.clear();
-            tf.edit.value.push_str(self.ely_password.as_str());
-            let max_c = tf.edit.value.chars().count();
-            tf.edit.cursor = cur.min(max_c);
-            tf.edit.highlight = hi.min(max_c);
-        }
-    }
-
-    fn capture_and_remask_pass_widget(&mut self) {
-        if let Some(tf) = self.ely_widgets.text_field_mut(self.ely_pass_id) {
-            self.ely_password.set_str(&tf.edit.value);
-            if !self.show_password {
-                let cur = tf.edit.cursor;
-                let hi = tf.edit.highlight;
-                unsafe {
-                    for b in tf.edit.value.as_bytes_mut() {
-                        ptr::write_volatile(b, 0);
-                    }
+            FocusedField::ElyPass => {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf).to_owned();
+                self.with_active_edit(FocusedField::ElyPass, |ed| ed.insert_text(&s));
+                true
+            }
+            FocusedField::ElyTotp => {
+                if ch.is_ascii_alphanumeric() {
+                    let mut buf = [0u8; 4];
+                    self.ely_totp_edit.insert_text(ch.encode_utf8(&mut buf));
+                    self.ely_totp.set_str(&self.ely_totp_edit.value);
                 }
-                tf.edit.value = self.ely_password.masked_display();
-                tf.edit.cursor = cur;
-                tf.edit.highlight = hi;
+                true
             }
-        }
-        if let Some(tf) = self.ely_widgets.text_field(self.ely_totp_id) {
-            self.ely_totp.set_str(tf.value());
         }
     }
 
-    fn refresh_suggestions(&mut self) {
-        if let Some(tf) = self.offline_widgets.text_field_mut(self.offline_name_id) {
-            tf.suggestion = tf
-                .value()
-                .is_empty()
-                .then(|| "Offline username (1-16 chars)".to_owned());
+    fn with_active_edit(&mut self, field: FocusedField, f: impl FnOnce(&mut TextEdit)) {
+        match field {
+            FocusedField::OfflineName => f(&mut self.offline_name),
+            FocusedField::ElyUser => f(&mut self.ely_user),
+            FocusedField::ElyPass => {
+                self.unmask_pass_for_edit();
+                f(&mut self.ely_pass_edit);
+                self.capture_and_remask_pass();
+            }
+            FocusedField::ElyTotp => {
+                f(&mut self.ely_totp_edit);
+                self.ely_totp.set_str(&self.ely_totp_edit.value);
+            }
         }
-        if let Some(tf) = self.ely_widgets.text_field_mut(self.ely_user_id) {
-            tf.suggestion = tf
-                .value()
-                .is_empty()
-                .then(|| "Ely.by username or email".to_owned());
+    }
+
+    fn unmask_pass_for_edit(&mut self) {
+        if !self.show_password {
+            let cur = self.ely_pass_edit.cursor;
+            let hi = self.ely_pass_edit.highlight;
+            self.ely_pass_edit.value.clear();
+            self.ely_pass_edit.value.push_str(self.ely_password.as_str());
+            let max_c = char_len(&self.ely_pass_edit.value);
+            self.ely_pass_edit.cursor = cur.min(max_c);
+            self.ely_pass_edit.highlight = hi.min(max_c);
         }
-        if let Some(tf) = self.ely_widgets.text_field_mut(self.ely_pass_id) {
-            tf.suggestion = self.ely_password.is_empty().then(|| "Password".to_owned());
-        }
-        if let Some(tf) = self.ely_widgets.text_field_mut(self.ely_totp_id) {
-            tf.suggestion = tf
-                .value()
-                .is_empty()
-                .then(|| "2FA code (optional)".to_owned());
+    }
+
+    fn capture_and_remask_pass(&mut self) {
+        self.ely_password.set_str(&self.ely_pass_edit.value);
+        if !self.show_password {
+            let cur = self.ely_pass_edit.cursor;
+            let hi = self.ely_pass_edit.highlight;
+            unsafe {
+                for b in self.ely_pass_edit.value.as_bytes_mut() {
+                    ptr::write_volatile(b, 0);
+                }
+            }
+            self.ely_pass_edit.value = self.ely_password.masked_display();
+            self.ely_pass_edit.cursor = cur.min(char_len(&self.ely_pass_edit.value));
+            self.ely_pass_edit.highlight = hi.min(char_len(&self.ely_pass_edit.value));
         }
     }
 
@@ -819,28 +931,27 @@ impl AccountSwitcherUi {
             }
             AccountHit::ToggleShowPassword => {
                 self.show_password = !self.show_password;
-                if let Some(tf) = self.ely_widgets.text_field_mut(self.ely_pass_id) {
-                    if self.show_password {
-                        tf.set_value(self.ely_password.as_str());
-                    } else {
-                        unsafe {
-                            for b in tf.edit.value.as_bytes_mut() {
-                                ptr::write_volatile(b, 0);
-                            }
+                if self.show_password {
+                    self.ely_pass_edit.set_value(self.ely_password.as_str());
+                } else {
+                    unsafe {
+                        for b in self.ely_pass_edit.value.as_bytes_mut() {
+                            ptr::write_volatile(b, 0);
                         }
-                        let masked = self.ely_password.masked_display();
-                        tf.set_value(&masked);
                     }
+                    let masked = self.ely_password.masked_display();
+                    self.ely_pass_edit.set_value(&masked);
+                }
+                false
+            }
+            AccountHit::PasteField(field) => {
+                if let Some(clip) = host.clipboard_text() {
+                    self.paste_into_field(field, &clip);
                 }
                 false
             }
             AccountHit::SubmitOffline => {
-                let name = self
-                    .offline_widgets
-                    .text_field(self.offline_name_id)
-                    .map_or("", TextField::value)
-                    .trim()
-                    .to_owned();
+                let name = self.offline_name.value.trim().to_owned();
                 if !valid_offline_name(&name) {
                     self.feedback_banner = Some((
                         "Invalid offline name: use 1–16 ASCII letters, digits, or '_'.".to_owned(),
@@ -857,10 +968,7 @@ impl AccountSwitcherUi {
                         session_policy: policy,
                     },
                 ) {
-                    if let Some(tf) = self.offline_widgets.text_field_mut(self.offline_name_id) {
-                        tf.set_value("");
-                    }
-                    self.refresh_suggestions();
+                    self.offline_name.set_value("");
                     self.sub_view = AccountSubView::Overview;
                     self.feedback_banner =
                         Some((format!("Switched to offline account '{name}'."), false));
@@ -889,12 +997,7 @@ impl AccountSwitcherUi {
                 false
             }
             AccountHit::SubmitElyBy => {
-                let username = self
-                    .ely_widgets
-                    .text_field(self.ely_user_id)
-                    .map_or("", TextField::value)
-                    .trim()
-                    .to_owned();
+                let username = self.ely_user.value.trim().to_owned();
                 if username.is_empty() || self.ely_password.is_empty() {
                     self.feedback_banner = Some((
                         "Enter both Ely.by username/email and password.".to_owned(),
@@ -950,6 +1053,7 @@ impl AccountSwitcherUi {
         let view_bot = ay + ah;
         let in_view = |ry: f32, rh: f32| ry + rh >= view_top && ry <= view_bot;
         let mut y = ay - scroll_y;
+        let millis = host.millis();
 
         // 1. Active Session Card (always grounded in real client/session state)
         let active_card_h = 62.0;
@@ -960,7 +1064,7 @@ impl AccountSwitcherUi {
 
         let active_name = bridge_active
             .map(|p| p.name.clone())
-            .or_else(|| live_profile.as_ref().map(|gp| gp.name.clone()))
+            .or_else(|| live_profile.as_ref().map(|gp| gp.name.to_owned()))
             .unwrap_or_else(|| "Title Screen Session".to_owned());
 
         let (active_uuid_str, provider_badge, badge_col) = if let Some(bp) = bridge_active {
@@ -971,7 +1075,7 @@ impl AccountSwitcherUi {
             )
         } else if let Some(ref gp) = live_profile {
             let uuid_fmt = format_uuid_hyphenated(gp.uuid);
-            let is_offline = gp.uuid == offline_uuid(&gp.name);
+            let is_offline = gp.uuid == offline_uuid(gp.name);
             let (lbl, col) = if is_offline {
                 ("Offline (UUID v3)", COLOR_NEUTRAL)
             } else {
@@ -1041,11 +1145,11 @@ impl AccountSwitcherUi {
 
             let conn_line = match server {
                 Some(ref s) if s.integrated_local => {
-                    let world_name = s.name.as_deref().unwrap_or("Singleplayer");
+                    let world_name = s.name.unwrap_or("Singleplayer");
                     format!("World: {world_name} (Integrated)")
                 }
                 Some(ref s) => {
-                    let addr = s.address.as_deref().unwrap_or("Multiplayer");
+                    let addr = s.address.unwrap_or("Multiplayer");
                     format!("Server: {addr}")
                 }
                 None => "Not connected to a world/server".to_owned(),
@@ -1330,21 +1434,39 @@ impl AccountSwitcherUi {
                         true,
                     );
 
-                    let field_rect = [ax + 8.0, y + 21.0, (aw - 16.0).max(80.0), 20.0];
-                    if let Some(tf) = self.offline_widgets.text_field_mut(self.offline_name_id) {
-                        tf.rect = field_rect;
-                    }
-                    let _ = self.offline_widgets.draw(draw, host, mouse);
+                    let full_fw = (aw - 16.0).max(80.0);
+                    let field_w = (full_fw - 50.0).max(60.0);
+                    let field_rect = [ax + 8.0, y + 21.0, field_w, 20.0];
+                    self.offline_rect = field_rect;
+                    draw_touch_text_edit(
+                        draw,
+                        field_rect,
+                        &self.offline_name.value,
+                        "Offline username (1-16 chars)",
+                        self.focused_field == Some(FocusedField::OfflineName),
+                        self.offline_name.cursor,
+                        millis,
+                    );
 
-                    let candidate = self
-                        .offline_widgets
-                        .text_field(self.offline_name_id)
-                        .map_or("", TextField::value)
-                        .trim()
-                        .to_owned();
+                    let paste_btn = [ax + 12.0 + field_w, y + 21.0, 46.0, 20.0];
+                    draw_pill_button(
+                        draw,
+                        paste_btn,
+                        "Paste",
+                        true,
+                        false,
+                        rect_contains(paste_btn, mouse),
+                        false,
+                    );
+                    self.hits.push((
+                        paste_btn,
+                        AccountHit::PasteField(FocusedField::OfflineName),
+                    ));
+
+                    let candidate = self.offline_name.value.trim().to_owned();
                     let valid = valid_offline_name(&candidate);
                     let preview = if candidate.is_empty() {
-                        "UUID v3 Preview: tap field above to type username".to_owned()
+                        "UUID v3 Preview: tap field above or Paste to enter username".to_owned()
                     } else if valid {
                         format!(
                             "OfflinePlayer v3 UUID: {}",
@@ -1505,23 +1627,54 @@ impl AccountSwitcherUi {
                     );
 
                     let fw = (aw - 16.0).max(90.0);
-                    let u_rect = [ax + 8.0, y + 21.0, fw, 20.0];
-                    let pw_w = (fw - 54.0).max(60.0);
+                    let u_w = (fw - 50.0).max(60.0);
+                    let u_rect = [ax + 8.0, y + 21.0, u_w, 20.0];
+                    let pw_w = (fw - 100.0).max(60.0);
                     let p_rect = [ax + 8.0, y + 45.0, pw_w, 20.0];
                     let t_rect = [ax + 8.0, y + 69.0, fw, 20.0];
 
-                    if let Some(tf) = self.ely_widgets.text_field_mut(self.ely_user_id) {
-                        tf.rect = u_rect;
-                    }
-                    if let Some(tf) = self.ely_widgets.text_field_mut(self.ely_pass_id) {
-                        tf.rect = p_rect;
-                    }
-                    if let Some(tf) = self.ely_widgets.text_field_mut(self.ely_totp_id) {
-                        tf.rect = t_rect;
-                    }
-                    let _ = self.ely_widgets.draw(draw, host, mouse);
+                    self.ely_user_rect = u_rect;
+                    self.ely_pass_rect = p_rect;
+                    self.ely_totp_rect = t_rect;
 
-                    let show_btn = [ax + 12.0 + pw_w, y + 45.0, 50.0, 20.0];
+                    draw_touch_text_edit(
+                        draw,
+                        u_rect,
+                        &self.ely_user.value,
+                        "Ely.by username or email",
+                        self.focused_field == Some(FocusedField::ElyUser),
+                        self.ely_user.cursor,
+                        millis,
+                    );
+                    let paste_u = [ax + 12.0 + u_w, y + 21.0, 46.0, 20.0];
+                    draw_pill_button(
+                        draw,
+                        paste_u,
+                        "Paste",
+                        true,
+                        false,
+                        rect_contains(paste_u, mouse),
+                        false,
+                    );
+                    self.hits
+                        .push((paste_u, AccountHit::PasteField(FocusedField::ElyUser)));
+
+                    let pass_display = if self.show_password {
+                        self.ely_password.as_str().to_owned()
+                    } else {
+                        self.ely_password.masked_display()
+                    };
+                    draw_touch_text_edit(
+                        draw,
+                        p_rect,
+                        &pass_display,
+                        "Password",
+                        self.focused_field == Some(FocusedField::ElyPass),
+                        self.ely_pass_edit.cursor,
+                        millis,
+                    );
+
+                    let show_btn = [ax + 12.0 + pw_w, y + 45.0, 44.0, 20.0];
                     draw_pill_button(
                         draw,
                         show_btn,
@@ -1533,10 +1686,30 @@ impl AccountSwitcherUi {
                     );
                     self.hits.push((show_btn, AccountHit::ToggleShowPassword));
 
-                    let has_user = self
-                        .ely_widgets
-                        .text_field(self.ely_user_id)
-                        .is_some_and(|tf| !tf.value().trim().is_empty());
+                    let paste_p = [ax + 60.0 + pw_w, y + 45.0, 44.0, 20.0];
+                    draw_pill_button(
+                        draw,
+                        paste_p,
+                        "Paste",
+                        true,
+                        false,
+                        rect_contains(paste_p, mouse),
+                        false,
+                    );
+                    self.hits
+                        .push((paste_p, AccountHit::PasteField(FocusedField::ElyPass)));
+
+                    draw_touch_text_edit(
+                        draw,
+                        t_rect,
+                        &self.ely_totp_edit.value,
+                        "2FA code (optional)",
+                        self.focused_field == Some(FocusedField::ElyTotp),
+                        self.ely_totp_edit.cursor,
+                        millis,
+                    );
+
+                    let has_user = !self.ely_user.value.trim().is_empty();
                     let can_submit = bridge_ok && has_user && !self.ely_password.is_empty();
                     let sign_btn = [ax + 8.0, y + 95.0, 114.0, 20.0];
                     draw_pill_button(

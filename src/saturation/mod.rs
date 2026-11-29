@@ -5,13 +5,12 @@
 use crate::theme::{
     COLOR_SATURATION_DEFAULT, FONT_HEIGHT, TEXT_MUTED, pulse_wave, with_alpha, with_opacity,
 };
-use mod_api::client::hud_layout::{Blend, GuiDraw};
+use mod_api::client::hud_layout::Blend;
 use mod_api::{
     ClientHost, ComponentId, DrawContext, Hand, Host, ItemKey, ItemResource, ItemStack,
     ItemTooltipEvent, LivingRef, PlayerFood, PlayerRef, Tag, Text,
 };
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 
 /// Persistent configuration for the Hunger Saturation Highlighter.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -120,7 +119,9 @@ impl HeldFoodCache {
         };
 
         for hand in candidates {
-            if let Some(stack) = living.hand_item(host, hand)
+            if let Some(stack) = living
+                .with_hand_item(host, hand, |v| v.project())
+                .flatten()
                 && stack.count() > 0
             {
                 let sig = (stack.item(), stack.damage(), stack.count());
@@ -306,7 +307,7 @@ pub fn render_saturation_overlay(
     if let Some(pred) = prediction
         && pred.gained_food > 0
     {
-        let mut draws = Vec::new();
+        let mut sprites: Vec<(&'static str, [f32; 4])> = Vec::new();
         let cur_food = food.level.clamp(0, 20);
         for n in 0..10 {
             let shank_min = (n * 2) as i32;
@@ -319,20 +320,17 @@ pub fn render_saturation_overlay(
                 } else {
                     "hud/food_half"
                 };
-                draws.push(GuiDraw::Sprite {
-                    sprite: Cow::Borrowed(sprite),
-                    x: sx as i32,
-                    y: sy as i32,
-                    w: 9,
-                    h: 9,
-                    region: None,
-                    color: with_alpha(0xFFFF_FFFF, preview_alpha),
-                    blend: Blend::Textured,
-                });
+                sprites.push((sprite, [sx.round(), sy.round(), 9.0, 9.0]));
             }
         }
-        if !draws.is_empty() {
-            let _ = draw.gui_paint(&draws);
+        if !sprites.is_empty() {
+            let color = with_alpha(0xFFFF_FFFF, preview_alpha);
+            let _ = draw.draw_gui(&mut |canvas| {
+                for &(sprite, dst) in &sprites {
+                    canvas.blit_sprite(sprite, dst, None, color, Blend::Textured)?;
+                }
+                Ok(())
+            });
         }
     }
 
@@ -447,7 +445,10 @@ pub fn append_food_tooltip(
     if !config.enabled || !config.show_item_tooltip {
         return;
     }
-    let Some(food) = read_stack_food(host, event.stack) else {
+    let Some(stack) = event.stack.project() else {
+        return;
+    };
+    let Some(food) = read_stack_food(host, &stack) else {
         return;
     };
     if food.nutrition == 0 && food.saturation <= 0.0 {
@@ -466,7 +467,7 @@ pub fn append_food_tooltip(
     let mut line2 = Text::literal(sat_str);
     line2.style.color = Some(format!("#{:06X}", config.highlight_rgb & 0x00FF_FFFF));
 
-    event.lines.push((line1, u32::MAX));
-    event.lines.push((line2, u32::MAX));
+    let _ = event.lines.push(line1, u32::MAX);
+    let _ = event.lines.push(line2, u32::MAX);
     let _ = TEXT_MUTED;
 }

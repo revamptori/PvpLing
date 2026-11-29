@@ -1,67 +1,46 @@
-diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index a10228c9..3d1c18f2 100644
---- a/crates/horizon-client/src/game.rs
-+++ b/crates/horizon-client/src/game.rs
-@@ -10476,6 +10476,7 @@ impl Game<'_> {
+diff --git a/crates/sunrise-client/src/game.rs b/crates/sunrise-client/src/game.rs
+index 1f0b892b21..766797b232 100644
+--- a/crates/sunrise-client/src/game.rs
++++ b/crates/sunrise-client/src/game.rs
+@@ -13980,6 +13980,7 @@ impl Game<'_> {
                      self.client_tick_steps(steps, Some(event_loop))?;
                      self.extras_frame(elapsed);
-                     self.extras_retry()?;
+                     self.follow_retry()?;
 +                    self.account_bridge_step()?;
                      self.apply_mouse_look();
                      self.input_look(elapsed.as_secs_f32());
-                     self.kinetics_frame();
-diff --git a/crates/horizon-client/src/game/native_hooks/base.rs b/crates/horizon-client/src/game/native_hooks/base.rs
-index 9aad7e6d..407e1488 100644
---- a/crates/horizon-client/src/game/native_hooks/base.rs
-+++ b/crates/horizon-client/src/game/native_hooks/base.rs
-@@ -4725,6 +4725,9 @@ impl Game<'_> {
-         if Self::another_mods(mod_id) {
-             return None;
-         }
-+        if key == crate::game::account_bridge::BRIDGE_STATUS_KEY {
-+            return crate::game::account_bridge::status_json();
-+        }
-         self.stored_setting(mod_id, key)
-     }
-     pub(super) fn stored_setting(&self, mod_id: &str, key: &str) -> Option<String> {
-@@ -4735,6 +4738,10 @@ impl Game<'_> {
-         if Self::another_mods(mod_id) {
-             return;
-         }
-+        if key == crate::game::account_bridge::BRIDGE_ACTION_KEY {
-+            crate::game::account_bridge::dispatch_action(value);
-+            return;
-+        }
-         self.store_setting(mod_id, key, value);
-     }
-     pub(super) fn store_setting(&self, mod_id: &str, key: &str, value: &str) -> bool {
-diff --git a/crates/horizon-client/src/game/starling/account_bridge.rs b/crates/horizon-client/src/game/starling/account_bridge.rs
+                     self.advance_flight();
+diff --git a/crates/sunrise-client/src/game/starling/account_bridge.rs b/crates/sunrise-client/src/game/starling/account_bridge.rs
 new file mode 100644
-index 00000000..66a3cdca
+index 0000000000..aa1d14f51f
 --- /dev/null
-+++ b/crates/horizon-client/src/game/starling/account_bridge.rs
-@@ -0,0 +1,343 @@
++++ b/crates/sunrise-client/src/game/starling/account_bridge.rs
+@@ -0,0 +1,377 @@
 +//! Zero-token native mod bridge for Starling's Android/in-game account manager
-+//! (`horizon_client::accounts` + `starling_account`).
++//! (`sunrise_client::accounts` + `starling_account`).
 +//!
-+//! Exposes two owner-checked synthetic setting keys on `Game::setting` / `Game::set_setting`
-+//! without altering the frozen `horizon-mod-api` v0.2 wire ABI:
-+//! - `__starling_account_status`: read-only JSON summary of saved profile metadata
++//! Synchronizes non-secret profile metadata and consumes one-shot action files inside
++//! `<config_dir>/pvpling/` without altering the frozen `sunrise-mod-api` v0.2 wire ABI:
++//! - `.starling-account-status.json`: read-only JSON summary of saved profile metadata
 +//!   (`key`, `name`, `uuid`, `provider`, `active`) and current sign-in flow stage.
-+//!   Access tokens, refresh tokens, passwords, and Android Keystore blobs never leave
-+//!   `horizon_client::accounts::store()`.
-+//! - `__starling_account_action`: action dispatch (`select`, `add_offline`, `start_microsoft`,
-+//!   `start_ely`, `remove`, `cancel`, `open_browser`) plus clean world/server session
-+//!   transition once `horizon_client::accounts::state()` settles.
++//!   Access tokens, refresh tokens, passwords, and Android Keystore `.sealed` blobs never
++//!   leave `sunrise_client::accounts`.
++//! - `.starling-account-action.json`: one-shot action dispatch (`select`, `add_offline`,
++//!   `start_microsoft`, `start_ely`, `remove`, `cancel`, `open_browser`), zeroized in
++//!   memory and unlinked immediately upon receipt, plus clean world/server session
++//!   transition once `sunrise_client::accounts::state()` settles.
 +
 +use super::Game;
-+use horizon_client::accounts::{self, Provider, SignInStage, State};
-+use horizon_protocol::crypto::{offline_uuid, uuid_string};
 +use serde::{Deserialize, Serialize};
++use std::fs;
++use std::path::Path;
 +use std::sync::{Mutex, OnceLock, PoisonError};
++use sunrise_client::accounts::{self, Provider, SignInStage, State};
++use sunrise_protocol::crypto::{offline_uuid, uuid_string};
 +
-+pub(in crate::game) const BRIDGE_STATUS_KEY: &str = "__starling_account_status";
-+pub(in crate::game) const BRIDGE_ACTION_KEY: &str = "__starling_account_action";
++const BRIDGE_DIR: &str = "pvpling";
++const STATUS_FILE: &str = ".starling-account-status.json";
++const ACTION_FILE: &str = ".starling-account-action.json";
 +const BRIDGE_PROTOCOL_VERSION: u32 = 1;
 +
 +#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,14 +127,15 @@ index 00000000..66a3cdca
 +}
 +
 +#[derive(Default)]
-+struct PendingBridgeSwitch {
++struct PendingBridgeState {
 +    policy: Option<SessionTransitionPolicy>,
 +    target_key: Option<String>,
++    last_written_status: String,
 +}
 +
-+fn pending() -> std::sync::MutexGuard<'static, PendingBridgeSwitch> {
-+    static PENDING: OnceLock<Mutex<PendingBridgeSwitch>> = OnceLock::new();
-+    PENDING
++fn state_lock() -> std::sync::MutexGuard<'static, PendingBridgeState> {
++    static STATE: OnceLock<Mutex<PendingBridgeState>> = OnceLock::new();
++    STATE
 +        .get_or_init(Mutex::default)
 +        .lock()
 +        .unwrap_or_else(PoisonError::into_inner)
@@ -194,8 +174,7 @@ index 00000000..66a3cdca
 +    )
 +}
 +
-+/// Serializes non-secret saved profile metadata and current sign-in flow stage.
-+pub(in crate::game) fn status_json() -> Option<String> {
++fn status_json() -> Option<String> {
 +    if !accounts::in_game() {
 +        return None;
 +    }
@@ -257,12 +236,40 @@ index 00000000..66a3cdca
 +    .ok()
 +}
 +
-+/// Dispatches an owner-checked account action from a native mod without persisting
-+/// credentials or raw request payloads to `mod_settings.json`.
-+pub(in crate::game) fn dispatch_action(raw_json: &str) {
++fn sync_bridge_files(config_root: &Path) {
 +    if !accounts::in_game() {
 +        return;
 +    }
++    let dir = config_root.join(BRIDGE_DIR);
++    let action_path = dir.join(ACTION_FILE);
++    if let Ok(mut raw_bytes) = fs::read(&action_path) {
++        let _ = fs::remove_file(&action_path);
++        if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
++            dispatch_action(raw_str);
++        }
++        for byte in &mut raw_bytes {
++            unsafe { std::ptr::write_volatile(byte, 0) };
++        }
++        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
++    }
++
++    if let Some(json) = status_json() {
++        let should_write = {
++            let st = state_lock();
++            st.last_written_status != json || !dir.join(STATUS_FILE).is_file()
++        };
++        if should_write && fs::create_dir_all(&dir).is_ok() {
++            let tmp = dir.join(".starling-account-status.json.tmp");
++            if fs::write(&tmp, json.as_bytes()).is_ok()
++                && fs::rename(&tmp, dir.join(STATUS_FILE)).is_ok()
++            {
++                state_lock().last_written_status = json;
++            }
++        }
++    }
++}
++
++fn dispatch_action(raw_json: &str) {
 +    let Ok(action) = serde_json::from_str::<BridgeActionRequest>(raw_json) else {
 +        log::warn!("Starling account bridge: ignored malformed action request");
 +        return;
@@ -273,9 +280,9 @@ index 00000000..66a3cdca
 +            session_policy,
 +        } => {
 +            {
-+                let mut p = pending();
-+                p.policy = Some(session_policy);
-+                p.target_key = Some(key.clone());
++                let mut st = state_lock();
++                st.policy = Some(session_policy);
++                st.target_key = Some(key.clone());
 +            }
 +            accounts::select(key);
 +        }
@@ -287,9 +294,9 @@ index 00000000..66a3cdca
 +            let trimmed = name.trim().to_owned();
 +            if select_now {
 +                {
-+                    let mut p = pending();
-+                    p.policy = Some(session_policy);
-+                    p.target_key = Some(format!("offline:{trimmed}"));
++                    let mut st = state_lock();
++                    st.policy = Some(session_policy);
++                    st.target_key = Some(format!("offline:{trimmed}"));
 +                }
 +                accounts::add_offline(trimmed);
 +            } else {
@@ -314,24 +321,26 @@ index 00000000..66a3cdca
 +            accounts::remove(key);
 +        }
 +        BridgeActionRequest::Cancel => {
-+            pending().policy = None;
++            state_lock().policy = None;
 +            accounts::cancel();
 +        }
 +        BridgeActionRequest::OpenBrowser { url } => {
 +            if allowed_verification_url(&url) {
-+                let _ = horizon_client::platform::open_link(&url);
++                let _ = sunrise_client::platform::open_link(&url);
 +            }
 +        }
 +    }
 +}
 +
 +impl Game<'_> {
-+    /// Completes any pending world/server disconnect or reconnect once an async
-+    /// `horizon_client::accounts` profile switch finishes refreshing its session.
-+    pub(in crate::game) fn account_bridge_step(&mut self) -> horizon_client::Result<()> {
++    /// Synchronizes non-secret account bridge files and completes any pending world/server
++    /// disconnect or reconnect once an async `sunrise_client::accounts` switch settles.
++    pub(in crate::game) fn account_bridge_step(&mut self) -> sunrise_client::Result<()> {
++        sync_bridge_files(&self.config_root);
++
 +        let policy = {
-+            let mut p = pending();
-+            let Some(policy) = p.policy else {
++            let mut st = state_lock();
++            let Some(policy) = st.policy else {
 +                return Ok(());
 +            };
 +            match accounts::state() {
@@ -339,20 +348,20 @@ index 00000000..66a3cdca
 +                    return Ok(());
 +                }
 +                State::Failed(_) => {
-+                    p.policy = None;
-+                    p.target_key = None;
++                    st.policy = None;
++                    st.target_key = None;
 +                    return Ok(());
 +                }
 +                State::SignedIn(_) | State::OfflineProfile(_) | State::Offline => {
-+                    if let Some(expected) = &p.target_key
++                    if let Some(expected) = &st.target_key
 +                        && accounts::player_key().as_ref() != Some(expected)
 +                    {
-+                        p.policy = None;
-+                        p.target_key = None;
++                        st.policy = None;
++                        st.target_key = None;
 +                        return Ok(());
 +                    }
-+                    p.policy = None;
-+                    p.target_key = None;
++                    st.policy = None;
++                    st.target_key = None;
 +                    policy
 +                }
 +            }

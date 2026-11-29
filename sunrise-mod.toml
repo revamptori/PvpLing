@@ -1,0 +1,15 @@
+id = "pvpling"
+name = "PvPLing"
+version = "0.1.0"
+description = "Lightweight PvP & QoL client utility mod for Starling Android (Armor HUD, Saturation & Food Preview, Effects HUD, and In-Game Account Switcher)."
+authors = ["PvPLing Contributors"]
+license = "MIT"
+homepage = "https://github.com/revamptori/PvpLing"
+issues = "https://github.com/revamptori/PvpLing/issues"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+sunrise = "819c05ad2e1cce11b2aadedd7e29c3d68b178b86"

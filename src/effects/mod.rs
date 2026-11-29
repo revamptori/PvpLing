@@ -9,12 +9,13 @@ use crate::theme::{
     PANEL_BG_RGB, TEXT_MUTED, TEXT_PRIMARY, draw_bar, draw_panel, pulse_wave, with_alpha,
     with_opacity,
 };
-use mod_api::client::hud_layout::{Blend, GuiDraw};
+use mod_api::client::hud_layout::Blend;
 use mod_api::{ActiveEffect, ClientHost, DrawContext, EffectCategory, EffectKey, LivingRef};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 
 /// Layout orientation of the Effects HUD.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,9 +314,9 @@ impl EffectsRuntimeCache {
 
     fn metadata(&mut self, host: &dyn ClientHost, key: EffectKey) -> &CachedEffectMeta {
         self.meta.entry(key).or_insert_with(|| {
-            let id = key.id(host);
-            let sprite = effect_sprite_path(&id);
-            let name = resolve_effect_display_name(host, &id);
+            let id = key.id(host).unwrap_or("minecraft:speed");
+            let sprite = effect_sprite_path(id);
+            let name = resolve_effect_display_name(host, id);
             let polarity = EffectPolarity::from_api(key.category(host));
             CachedEffectMeta {
                 sprite,
@@ -332,10 +333,17 @@ impl EffectsRuntimeCache {
         living: LivingRef,
         config: &EffectsConfig,
     ) -> Vec<EffectEntryView> {
-        let Some(active) = living.effects(host) else {
+        let mut active = Vec::new();
+        if living
+            .visit_effects(host, &mut |eff| {
+                active.push(eff);
+                ControlFlow::Continue(())
+            })
+            .is_err()
+        {
             self.peak_ticks.clear();
             return Vec::new();
-        };
+        }
 
         // Prune expired peak-duration trackers when effect disappears.
         self.peak_ticks.retain(|&(k, amp), _| {
@@ -757,17 +765,11 @@ fn draw_effect_sprite(
     } else {
         255
     };
-    let cmd = GuiDraw::Sprite {
-        sprite: Cow::Owned(sprite.to_owned()),
-        x: at[0].round() as i32,
-        y: at[1].round() as i32,
-        w: size.round() as i32,
-        h: size.round() as i32,
-        region: None,
-        color: with_alpha(0xFFFF_FFFF, alpha),
-        blend: Blend::Textured,
-    };
-    let _ = draw.gui_paint(&[cmd]);
+    let dst = [at[0].round(), at[1].round(), size.round(), size.round()];
+    let color = with_alpha(0xFFFF_FFFF, alpha);
+    let _ = draw.draw_gui(&mut |canvas| {
+        canvas.blit_sprite(sprite, dst, None, color, Blend::Textured)
+    });
 }
 
 #[inline]
