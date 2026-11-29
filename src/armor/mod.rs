@@ -7,13 +7,12 @@ use crate::theme::{
     BORDER_SUBTLE, COLOR_DANGER, COLOR_WARNING, FONT_HEIGHT, PANEL_BG_RGB, TEXT_DIM, TEXT_MUTED,
     TEXT_PRIMARY, draw_bar, draw_panel, durability_color, pulse_wave, with_alpha, with_opacity,
 };
-use mod_api::client::hud_layout::{Blend, GuiDraw};
+use mod_api::client::hud_layout::Blend;
 use mod_api::{
     ClientHost, ComponentId, DrawContext, EquipmentSlot, Host, Identifier, ItemKey, ItemResource,
     ItemStack, LivingRef, Tag,
 };
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 
 /// Orientation of the Armor HUD box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,8 +268,13 @@ impl ArmorSlotView {
 pub fn collect_live_armor(host: &dyn ClientHost, living: LivingRef) -> [ArmorSlotView; 4] {
     let damage_component = ComponentId::new("minecraft:damage");
     ArmorSlotKind::ALL.map(|slot| {
-        match living.equipment(host, slot.equipment_slot()) {
-            Some(stack) if stack.count() > 0 && stack.item().id(host) != "minecraft:air" => {
+        match living
+            .with_equipment(host, slot.equipment_slot(), |view| view.project())
+            .flatten()
+        {
+            Some(stack)
+                if stack.count() > 0 && stack.item().id(host) != Some("minecraft:air") =>
+            {
                 let durability = read_stack_durability(host, &stack);
                 let undamaged_visual = damage_component.as_ref().and_then(|dmg_id| {
                     ItemResource::of(&stack)
@@ -620,15 +624,10 @@ fn draw_empty_slot_silhouette(
     at: [f32; 2],
     size: f32,
 ) {
-    let cmd = GuiDraw::Sprite {
-        sprite: Cow::Borrowed(slot.empty_slot_sprite()),
-        x: at[0].round() as i32,
-        y: at[1].round() as i32,
-        w: size.round() as i32,
-        h: size.round() as i32,
-        region: None,
-        color: TEXT_PRIMARY & 0x88FF_FFFF,
-        blend: Blend::Textured,
-    };
-    let _ = draw.gui_paint(&[cmd]);
+    let dst = [at[0].round(), at[1].round(), size.round(), size.round()];
+    let color = TEXT_PRIMARY & 0x88FF_FFFF;
+    let sprite = slot.empty_slot_sprite();
+    let _ = draw.draw_gui(&mut |canvas| {
+        canvas.blit_sprite(sprite, dst, None, color, Blend::Textured)
+    });
 }

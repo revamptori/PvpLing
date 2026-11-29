@@ -11,11 +11,13 @@
 //! 6. `SettingSpec::check()` validation, `en_us.json` localization completeness, config JSON
 //!    round-trips/sanitization, and `mod_api::testing` `FakeHost` + `with_mods` lifecycle.
 
+use mod_api::client::hud_layout::{Blend, PoseOp};
 use mod_api::prelude::ItemsHost;
 use mod_api::testing::{FakeHost, with_mods};
 use mod_api::{
-    DrawContext, EffectCategory, GuiDraw, GuiEntity, GuiEntityError, GuiEntityView, Identifier,
-    ItemKey, ItemStack, ModEntry, RegisterGuiLayersEvent, Tag, TextFormError,
+    Compound, DrawContext, EffectCategory, GuiBlitRegion, GuiCanvas, GuiDrawError, GuiEntity,
+    GuiEntityError, GuiEntityView, GuiSpriteRegion, GuiVertex, Identifier, ItemKey, ItemStack,
+    ModEntry, SettingValue, Tag, Text, TextLayoutSize, TextLayoutSpec,
 };
 use pvpling::accounts::{
     AccountProvider, BridgeActionRequest, BridgeFlowStatus, BridgeStatusPayload, SavedProfile,
@@ -96,40 +98,160 @@ impl DrawContext for RecordingDrawContext {
         (text.chars().count() as f32) * 6.0
     }
 
-    fn gui_paint(&mut self, draws: &[GuiDraw]) -> Result<(), TextFormError> {
-        for op in draws {
-            match op {
-                GuiDraw::Sprite {
-                    sprite,
-                    x,
-                    y,
-                    w,
-                    h,
-                    color,
-                    ..
-                } => {
-                    self.sprite(
-                        sprite,
-                        [0.0, 0.0, *w as f32, *h as f32],
-                        [*x as f32, *y as f32, *w as f32, *h as f32],
-                        Some(*color),
-                    );
-                }
-                GuiDraw::Text {
-                    text,
-                    x,
-                    y,
-                    color,
-                    shadow,
-                } => self.text(&format!("{text:?}"), [*x as f32, *y as f32], *color, *shadow),
-                _ => {}
-            }
-        }
-        self.gui_ops += draws.len();
-        Ok(())
+    fn draw_gui(
+        &mut self,
+        draw: &mut dyn FnMut(&mut dyn GuiCanvas) -> Result<(), GuiDrawError>,
+    ) -> Result<(), GuiDrawError> {
+        draw(self)
     }
 
     fn entity(&mut self, _entity: &GuiEntity, _view: GuiEntityView) -> Result<(), GuiEntityError> {
+        Ok(())
+    }
+}
+
+impl GuiCanvas for RecordingDrawContext {
+    fn size(&self) -> [f32; 2] {
+        self.screen
+    }
+
+    fn scope(
+        &mut self,
+        _ops: &[PoseOp],
+        _scissor: Option<[f32; 4]>,
+        draw: &mut dyn FnMut(&mut dyn GuiCanvas) -> Result<(), GuiDrawError>,
+    ) -> Result<(), GuiDrawError> {
+        draw(self)
+    }
+
+    fn fill(&mut self, rect: [f32; 4], argb: u32) -> Result<(), GuiDrawError> {
+        self.fills.push((rect, argb));
+        Ok(())
+    }
+
+    fn fill_gradient(
+        &mut self,
+        rect: [f32; 4],
+        top: u32,
+        _bottom: u32,
+    ) -> Result<(), GuiDrawError> {
+        self.fills.push((rect, top));
+        Ok(())
+    }
+
+    fn triangles(&mut self, _triangles: &[[GuiVertex; 3]]) -> Result<(), GuiDrawError> {
+        Ok(())
+    }
+
+    fn text(
+        &mut self,
+        text: &Text,
+        at: [f32; 2],
+        argb: u32,
+        shadow: bool,
+    ) -> Result<(), GuiDrawError> {
+        self.texts.push((format!("{text:?}"), at, argb, shadow));
+        Ok(())
+    }
+
+    fn text_with_word_wrap(
+        &mut self,
+        _text: &Text,
+        _at: [f32; 2],
+        _spec: TextLayoutSpec,
+        _argb: u32,
+        _shadow: bool,
+    ) -> Result<TextLayoutSize, GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
+    }
+
+    fn item(&mut self, stack: &ItemStack, at: [f32; 2], _seed: i32) -> Result<(), GuiDrawError> {
+        self.items.push((stack.item(), at, 16.0));
+        Ok(())
+    }
+
+    fn item_tinted(
+        &mut self,
+        stack: &ItemStack,
+        at: [f32; 2],
+        _seed: i32,
+        _argb: u32,
+    ) -> Result<(), GuiDrawError> {
+        self.items.push((stack.item(), at, 16.0));
+        Ok(())
+    }
+
+    fn item_decorations(
+        &mut self,
+        _stack: &ItemStack,
+        _at: [f32; 2],
+        _count: Option<&str>,
+    ) -> Result<(), GuiDrawError> {
+        Ok(())
+    }
+
+    fn blit_sprite(
+        &mut self,
+        name: &str,
+        dst: [f32; 4],
+        _region: Option<GuiSpriteRegion>,
+        argb: u32,
+        _blend: Blend,
+    ) -> Result<(), GuiDrawError> {
+        self.sprites
+            .push((name.to_owned(), [0.0, 0.0, dst[2], dst[3]], dst, Some(argb)));
+        self.gui_ops += 1;
+        Ok(())
+    }
+
+    fn atlas_sprite(&mut self, name: &str, dst: [f32; 4], argb: u32) -> Result<(), GuiDrawError> {
+        self.sprites
+            .push((name.to_owned(), [0.0, 0.0, dst[2], dst[3]], dst, Some(argb)));
+        Ok(())
+    }
+
+    fn blit(
+        &mut self,
+        texture: &str,
+        dst: [f32; 4],
+        _region: GuiBlitRegion,
+        argb: u32,
+        _blend: Blend,
+    ) -> Result<(), GuiDrawError> {
+        self.sprites.push((
+            texture.to_owned(),
+            [0.0, 0.0, dst[2], dst[3]],
+            dst,
+            Some(argb),
+        ));
+        Ok(())
+    }
+
+    fn texture(
+        &mut self,
+        id: &Identifier,
+        dst: [f32; 4],
+        _region: GuiBlitRegion,
+        argb: u32,
+    ) -> Result<(), GuiDrawError> {
+        self.sprites.push((
+            id.as_str().to_owned(),
+            [0.0, 0.0, dst[2], dst[3]],
+            dst,
+            Some(argb),
+        ));
+        Ok(())
+    }
+
+    fn player_face(
+        &mut self,
+        _uuid: u128,
+        _at: [f32; 2],
+        _size: f32,
+        _hat: bool,
+        _flip: bool,
+        _argb: u32,
+    ) -> Result<(), GuiDrawError> {
         Ok(())
     }
 }
@@ -284,7 +406,7 @@ fn armor_hud_measure_and_render_with_fake_host() {
 
 #[test]
 fn saturation_nbt_food_component_decodes_ieee754_float_bits() {
-    let mut map = BTreeMap::new();
+    let mut map = Compound::new();
     map.insert("nutrition".into(), Tag::Int(6));
     // Golden carrot: 14.4 saturation stored as IEEE-754 u32 bits in Tag::Float!
     map.insert("saturation".into(), Tag::Float(14.4_f32.to_bits()));
@@ -296,7 +418,7 @@ fn saturation_nbt_food_component_decodes_ieee754_float_bits() {
     assert!(!parsed.can_always_eat);
 
     // Golden apple with Tag::Double and can_always_eat = 1
-    let mut gapple = BTreeMap::new();
+    let mut gapple = Compound::new();
     gapple.insert("nutrition".into(), Tag::Short(4));
     gapple.insert("saturation".into(), Tag::Double(9.6_f64.to_bits()));
     gapple.insert("can_always_eat".into(), Tag::Byte(1));
@@ -306,12 +428,12 @@ fn saturation_nbt_food_component_decodes_ieee754_float_bits() {
     assert!(parsed_gapple.can_always_eat);
 
     // Negative nutrition or NaN float rejected safely
-    let mut bad = BTreeMap::new();
+    let mut bad = Compound::new();
     bad.insert("nutrition".into(), Tag::Int(-2));
     bad.insert("saturation".into(), Tag::Float(1.0_f32.to_bits()));
     assert!(parse_food_tag(&Tag::Compound(bad)).is_none());
 
-    let mut nan_map = BTreeMap::new();
+    let mut nan_map = Compound::new();
     nan_map.insert("nutrition".into(), Tag::Int(4));
     nan_map.insert("saturation".into(), Tag::Float(f32::NAN.to_bits()));
     assert!(parse_food_tag(&Tag::Compound(nan_map)).is_none());
@@ -811,29 +933,26 @@ fn config_json_roundtrip_sanitization_and_zero_credential_persistence() {
 
 #[test]
 fn mod_registration_and_layout_helpers_smoke_test() {
-    with_mods(
-        vec![ModEntry::new(MOD_ID, Box::new(PvpLingMod::default()))].into(),
-        || {
-            let pvpling = PvpLingMod::default();
-            let mut layers = Vec::new();
-            let layer_ev = RegisterGuiLayersEvent {
-                layers: &mut layers,
-            };
+    let mods: mod_api::Mods = vec![ModEntry::new(MOD_ID, Box::new(PvpLingMod::default()))].into();
+    with_mods(mods, || {
+        let mut cfg = PvpLingConfig::default();
+        assert!(cfg.apply_setting_value("armor_layout", SettingValue::Choice(1)));
+        assert_eq!(cfg.armor.layout, ArmorLayout::Horizontal);
+        assert!(cfg.apply_setting_value("saturation_color", SettingValue::Color(0x38BDF8)));
+        assert_eq!(cfg.saturation.highlight_rgb, 0x38BDF8);
 
-            for section in MenuSection::SIDEBAR {
-                assert!(!section.label().is_empty());
-            }
-            let modal = PvpLingMenuUi::modal_rect([854.0, 480.0], 6.0);
-            assert!(modal[2] > 300.0 && modal[3] > 200.0);
-            let shortcut = PvpLingMenuUi::shortcut_button_rect([854.0, 480.0], 6.0);
-            assert_eq!([shortcut[2], shortcut[3]], [66.0, 22.0]);
-            let pill = PvpLingMenuUi::hud_touch_pill_rect([854.0, 480.0], 6.0);
-            assert_eq!([pill[2], pill[3]], [48.0, 16.0]);
+        for section in MenuSection::SIDEBAR {
+            assert!(!section.label().is_empty());
+        }
+        let modal = PvpLingMenuUi::modal_rect([854.0, 480.0], 6.0);
+        assert!(modal[2] > 300.0 && modal[3] > 200.0);
+        let shortcut = PvpLingMenuUi::shortcut_button_rect([854.0, 480.0], 6.0);
+        assert_eq!([shortcut[2], shortcut[3]], [66.0, 22.0]);
+        let pill = PvpLingMenuUi::hud_touch_pill_rect([854.0, 480.0], 6.0);
+        assert_eq!([pill[2], pill[3]], [48.0, 16.0]);
 
-            assert!(LAYER_SATURATION.starts_with("pvpling:"));
-            assert!(LAYER_ARMOR.starts_with("pvpling:"));
-            assert!(LAYER_EFFECTS.starts_with("pvpling:"));
-            let _ = (&pvpling, layer_ev);
-        },
-    );
+        assert!(LAYER_SATURATION.starts_with("pvpling:"));
+        assert!(LAYER_ARMOR.starts_with("pvpling:"));
+        assert!(LAYER_EFFECTS.starts_with("pvpling:"));
+    });
 }

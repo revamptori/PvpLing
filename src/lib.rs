@@ -1,11 +1,11 @@
 //! **PvPLing** (`pvpling`) — Lightweight Android PvP utility mod for **Starling**
-//! (Horizon native Rust client • Minecraft: Java Edition 26.3 • `horizon-mod-api` v0.2).
+//! (Sunrise native Rust client • Minecraft: Java Edition 26.3 • `sunrise-mod-api` v0.2).
 //!
 //! Modules:
 //! - [`armor`] — Equipped Armor HUD with real item icons, exact durability & low-armor warnings.
 //! - [`saturation`] — Hunger Saturation Highlighter, exhaustion underlay & held-food preview.
 //! - [`effects`] — Active Effects HUD with real sprites, Roman amplifiers, categories & sorting.
-//! - [`accounts`] — In-Game Account Switcher bridged safely to `horizon_client::accounts`.
+//! - [`accounts`] — In-Game Account Switcher bridged safely to `sunrise_client::accounts`.
 //! - [`hud`] — Multi-resolution anchor positioning, safe-area clamping & touchscreen HUD Editor.
 //! - [`settings`] — Persistent JSON configuration, `SettingSpec` sync & touchscreen Settings Menu.
 
@@ -30,20 +30,23 @@ use crate::hud::{
     snap_rect,
 };
 use crate::saturation::{HeldFoodCache, append_food_tooltip, render_saturation_overlay};
-use crate::settings::{MenuEvent, MenuSection, PvpLingConfig, PvpLingMenuUi, register_all_settings};
+use crate::settings::{
+    MenuEvent, MenuSection, PvpLingConfig, PvpLingMenuUi, RegisteredSettings,
+    register_all_settings,
+};
 use crate::theme::{draw_pill_button, rect_contains};
 
 use mod_api::{
-    ClientDisconnectingEvent, ClientHost, ClientPlayerLoggingInEvent, ClientSetupEvent,
-    ClientStoppingEvent, ClientTickPreEvent, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
-    GuiLayerPlacement, GuiLayerPreEvent, GuiRenderPostEvent, Hooks, ItemTooltipEvent,
-    KeyConflictContext, KeyRegistration, LivingRef, RegisterGuiLayersEvent, Registrar,
-    RegistrationContext, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent,
-    ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
+    ClientHost, ClientPlayerLoggingInEvent, ClientPlayerLoggingOutEvent, ClientSetupContext,
+    ClientSetupEvent, ClientStoppingEvent, ClientTickPreEvent, ConfigScreenFactory, DrawContext,
+    Flow, GuiLayerPlacement, GuiLayerPreEvent, Hooks, Host, HudMode, ItemTooltipEvent,
+    KeyConflictContext, KeyRegistration, LivingRef, ModKeyMappingRef, RegisterGuiLayersEvent,
+    Registrar, RegistrationContext, RenderGuiPostEvent, ScreenCharTypedPreEvent,
+    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
     SettingChangedEvent, WindowResizeEvent,
 };
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const MOD_ID: &str = "pvpling";
 pub const KEY_OPEN_MENU: &str = "open_menu";
@@ -53,7 +56,7 @@ pub const KEY_ACCOUNTS: &str = "accounts";
 pub const LAYER_SATURATION: &str = "pvpling:saturation";
 pub const LAYER_ARMOR: &str = "pvpling:armor";
 pub const LAYER_EFFECTS: &str = "pvpling:effects";
-const VANILLA_HEALTH_LAYER: &str = "minecraft:player_health";
+const VANILLA_FOOD_LAYER: &str = "minecraft:food_level";
 const VANILLA_EFFECTS_LAYER: &str = "minecraft:effects";
 
 /// Active interactive modal mode.
@@ -68,6 +71,12 @@ pub enum OverlayMode {
 #[derive(Default)]
 struct RuntimeState {
     initialized: bool,
+    host_settings_synced: bool,
+    registered_settings: RegisteredSettings,
+    key_open_menu: Option<ModKeyMappingRef>,
+    key_hud_editor: Option<ModKeyMappingRef>,
+    key_accounts: Option<ModKeyMappingRef>,
+
     config: PvpLingConfig,
     config_dirty: bool,
     last_save_ms: u64,
@@ -96,11 +105,28 @@ impl RuntimeState {
         }
         self.initialized = true;
         self.config = PvpLingConfig::load_from_host(host);
-        self.config.sync_to_host_settings(host);
         self.menu_ui.accounts_ui.poll_host(host);
     }
 
-    fn flush_if_dirty(&mut self, host: &dyn ClientHost, force: bool) {
+    fn ensure_loaded_mut(&mut self, host: &mut dyn ClientHost) {
+        self.ensure_loaded(host);
+        if !self.host_settings_synced {
+            self.host_settings_synced = true;
+            let regs = self.registered_settings.clone();
+            self.config.sync_to_host_settings(host, &regs);
+        }
+        if self.key_open_menu.is_none() {
+            self.key_open_menu = host.mod_key_mapping(MOD_ID, KEY_OPEN_MENU).ok();
+        }
+        if self.key_hud_editor.is_none() {
+            self.key_hud_editor = host.mod_key_mapping(MOD_ID, KEY_HUD_EDITOR).ok();
+        }
+        if self.key_accounts.is_none() {
+            self.key_accounts = host.mod_key_mapping(MOD_ID, KEY_ACCOUNTS).ok();
+        }
+    }
+
+    fn flush_disk_if_dirty(&mut self, host: &dyn ClientHost, force: bool) {
         if !self.config_dirty {
             return;
         }
@@ -108,12 +134,32 @@ impl RuntimeState {
         if !force && now.saturating_sub(self.last_save_ms) < 400 {
             return;
         }
-        self.config.sync_to_host_settings(host);
         if let Err(err) = self.config.save_to_host(host) {
             log::warn!("PvPLing: failed saving config: {err}");
         }
         self.config_dirty = false;
         self.last_save_ms = now;
+        self.host_settings_synced = false;
+    }
+
+    fn flush_mut(&mut self, host: &mut dyn ClientHost, force: bool) {
+        if self.config_dirty {
+            let now = host.millis();
+            if force || now.saturating_sub(self.last_save_ms) >= 400 {
+                let regs = self.registered_settings.clone();
+                self.config.sync_to_host_settings(host, &regs);
+                if let Err(err) = self.config.save_to_host(host) {
+                    log::warn!("PvPLing: failed saving config: {err}");
+                }
+                self.config_dirty = false;
+                self.last_save_ms = now;
+                self.host_settings_synced = true;
+            }
+        } else if !self.host_settings_synced {
+            self.host_settings_synced = true;
+            let regs = self.registered_settings.clone();
+            self.config.sync_to_host_settings(host, &regs);
+        }
     }
 
     fn open_overlay(
@@ -136,10 +182,24 @@ impl RuntimeState {
         self.overlay = OverlayMode::Closed;
         self.editor_ui.clear_drag();
         self.menu_ui.on_close(host);
-        self.flush_if_dirty(host, true);
+        self.flush_disk_if_dirty(host, true);
         if self.opened_via_mod_screen {
             self.pending_mod_screen_close = true;
         }
+    }
+}
+
+struct PvpLingConfigScreenFactory(Arc<Mutex<RuntimeState>>);
+
+impl ConfigScreenFactory for PvpLingConfigScreenFactory {
+    fn create_screen(&self, host: &dyn ClientHost) -> bool {
+        let mut st = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.ensure_loaded(host);
+        st.open_overlay(OverlayMode::Menu, MenuSection::Armor, true, host);
+        true
     }
 }
 
@@ -152,7 +212,7 @@ fn resolve_local_living(host: &dyn ClientHost) -> Option<LivingRef> {
 
 #[derive(Default)]
 pub struct PvpLingMod {
-    state: Mutex<RuntimeState>,
+    state: Arc<Mutex<RuntimeState>>,
 }
 
 impl PvpLingMod {
@@ -249,10 +309,17 @@ fn collect_editor_boxes(
     }
 }
 
-#[mod_api::horizon_mod]
+#[mod_api::sunrise_mod]
 impl Hooks for PvpLingMod {
     fn register(&self, registrar: &mut dyn Registrar, _cx: &RegistrationContext) {
-        register_all_settings(registrar);
+        let regs = register_all_settings(registrar);
+        {
+            let mut st = self.lock_state();
+            st.registered_settings = regs;
+        }
+        let _ = registrar.register_config_screen(Arc::new(PvpLingConfigScreenFactory(Arc::clone(
+            &self.state,
+        ))));
 
         for (id, label, default_key) in [
             (
@@ -277,29 +344,140 @@ impl Hooks for PvpLingMod {
         _cx: &RegistrationContext,
         event: &mut RegisterGuiLayersEvent<'_>,
     ) {
-        event.layers.push(GuiLayer {
-            id: LAYER_SATURATION.to_owned(),
-            placement: GuiLayerPlacement::Above(VANILLA_HEALTH_LAYER.to_owned()),
-        });
-        event.layers.push(GuiLayer {
-            id: LAYER_ARMOR.to_owned(),
-            placement: GuiLayerPlacement::Above(LAYER_SATURATION.to_owned()),
-        });
-        event.layers.push(GuiLayer {
-            id: LAYER_EFFECTS.to_owned(),
-            placement: GuiLayerPlacement::Above(LAYER_ARMOR.to_owned()),
-        });
+        let sat_state = Arc::clone(&self.state);
+        let _ = event.layers.register(
+            LAYER_SATURATION.to_owned(),
+            GuiLayerPlacement::Above(VANILLA_FOOD_LAYER.to_owned()),
+            Box::new(move |host, draw| {
+                if !host.on(MOD_ID) || host.hud_mode() != HudMode::AllVisible {
+                    return;
+                }
+                let mut st = sat_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.ensure_loaded(host);
+                if !st.config.enabled {
+                    return;
+                }
+                if let Some(player) = host.local_player() {
+                    let living = resolve_local_living(host);
+                    let sat_cfg = st.config.saturation.clone();
+                    let text_shadow = st.config.general.text_shadow;
+                    render_saturation_overlay(
+                        draw,
+                        host,
+                        player,
+                        living,
+                        &sat_cfg,
+                        &mut st.food_cache,
+                        text_shadow,
+                    );
+                }
+            }),
+        );
+
+        let armor_state = Arc::clone(&self.state);
+        let _ = event.layers.register(
+            LAYER_ARMOR.to_owned(),
+            GuiLayerPlacement::Above(LAYER_SATURATION.to_owned()),
+            Box::new(move |host, draw| {
+                let mut st = armor_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.ensure_loaded(host);
+                st.frame_armor_rect = None;
+                if !host.on(MOD_ID)
+                    || host.hud_mode() != HudMode::AllVisible
+                    || !st.config.enabled
+                    || st.overlay == OverlayMode::HudEditor
+                    || !st.config.armor.enabled
+                {
+                    return;
+                }
+                let Some(living) = resolve_local_living(host) else {
+                    return;
+                };
+                let slots = collect_live_armor(host, living);
+                let Some(box_size) = measure_armor_hud(draw, &slots, &st.config.armor) else {
+                    return;
+                };
+                let screen = draw.size();
+                let exclusions = host.screen_exclusion();
+                let rect = st.config.armor.position.resolve(
+                    box_size,
+                    screen,
+                    st.config.general.safe_margin_px,
+                    &exclusions,
+                );
+                st.frame_armor_rect = Some(rect);
+                render_armor_hud(
+                    draw,
+                    &slots,
+                    &st.config.armor,
+                    rect,
+                    host.millis(),
+                    st.config.general.text_shadow,
+                );
+            }),
+        );
+
+        let effects_state = Arc::clone(&self.state);
+        let _ = event.layers.register(
+            LAYER_EFFECTS.to_owned(),
+            GuiLayerPlacement::Above(LAYER_ARMOR.to_owned()),
+            Box::new(move |host, draw| {
+                let mut st = effects_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.ensure_loaded(host);
+                if !host.on(MOD_ID)
+                    || host.hud_mode() != HudMode::AllVisible
+                    || !st.config.enabled
+                    || st.overlay == OverlayMode::HudEditor
+                    || !st.config.effects.enabled
+                {
+                    return;
+                }
+                let Some(living) = resolve_local_living(host) else {
+                    return;
+                };
+                let eff_cfg = st.config.effects.clone();
+                let entries = st.effects_cache.collect_live_effects(host, living, &eff_cfg);
+                let Some(box_size) = measure_effects_hud(draw, &entries, &eff_cfg) else {
+                    return;
+                };
+                let screen = draw.size();
+                let exclusions = host.screen_exclusion();
+                let safe = st.config.general.safe_margin_px;
+                let mut rect = eff_cfg.position.resolve(box_size, screen, safe, &exclusions);
+                if st.config.general.prevent_overlap
+                    && let Some(armor_rect) = st.frame_armor_rect
+                {
+                    rect = prevent_overlap(rect, armor_rect, screen, safe);
+                }
+                render_effects_hud(
+                    draw,
+                    &entries,
+                    &eff_cfg,
+                    rect,
+                    host.millis(),
+                    st.config.general.text_shadow,
+                );
+            }),
+        );
     }
 
-    fn client_setup(&self, host: &mut dyn ClientHost, _event: &mut ClientSetupEvent) {
+    fn client_setup(&self, context: &mut dyn ClientSetupContext, _event: &mut ClientSetupEvent) {
         let mut st = self.lock_state();
-        st.ensure_loaded(host);
+        st.key_open_menu = context.mod_key_mapping(MOD_ID, KEY_OPEN_MENU).ok();
+        st.key_hud_editor = context.mod_key_mapping(MOD_ID, KEY_HUD_EDITOR).ok();
+        st.key_accounts = context.mod_key_mapping(MOD_ID, KEY_ACCOUNTS).ok();
     }
 
     fn client_stopping(&self, host: &mut dyn ClientHost, _event: &mut ClientStoppingEvent) {
         let mut st = self.lock_state();
         st.menu_ui.accounts_ui.scrub_secrets();
-        st.flush_if_dirty(host, true);
+        st.flush_mut(host, true);
     }
 
     fn client_player_logging_in(
@@ -308,13 +486,17 @@ impl Hooks for PvpLingMod {
         _event: &mut ClientPlayerLoggingInEvent,
     ) {
         let mut st = self.lock_state();
-        st.ensure_loaded(host);
+        st.ensure_loaded_mut(host);
         st.food_cache.clear();
         st.effects_cache.clear_session();
         st.menu_ui.accounts_ui.poll_host(host);
     }
 
-    fn client_disconnecting(&self, host: &dyn ClientHost, _event: &mut ClientDisconnectingEvent) {
+    fn client_player_logging_out(
+        &self,
+        host: &mut dyn ClientHost,
+        _event: &mut ClientPlayerLoggingOutEvent,
+    ) {
         let mut st = self.lock_state();
         st.food_cache.clear();
         st.effects_cache.clear_session();
@@ -333,13 +515,16 @@ impl Hooks for PvpLingMod {
         st.frame_armor_rect = None;
     }
 
-    fn setting_changed(&self, host: &mut dyn ClientHost, event: &mut SettingChangedEvent<'_>) {
+    fn setting_changed(&self, host: &dyn Host, event: &mut SettingChangedEvent<'_>) {
         if event.mod_id != MOD_ID {
             return;
         }
         let mut st = self.lock_state();
-        st.ensure_loaded(host);
-        if st.config.apply_host_setting_key(host, event.key)
+        if !st.initialized {
+            st.initialized = true;
+            st.config = PvpLingConfig::load_from_host(host);
+        }
+        if st.config.apply_setting_value(event.key, event.value)
             && let Err(err) = st.config.save_to_host(host)
         {
             log::warn!("PvPLing: failed saving setting override: {err}");
@@ -347,8 +532,11 @@ impl Hooks for PvpLingMod {
     }
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
+        if !host.on(MOD_ID) {
+            return;
+        }
         let mut st = self.lock_state();
-        st.ensure_loaded(host);
+        st.ensure_loaded_mut(host);
 
         if st.pending_mod_screen_close {
             st.pending_mod_screen_close = false;
@@ -362,14 +550,20 @@ impl Hooks for PvpLingMod {
 
         // Poll registered keybinds
         let mut open_req: Option<(OverlayMode, MenuSection)> = None;
-        while host.consume_click(MOD_ID, KEY_OPEN_MENU) {
-            open_req = Some((OverlayMode::Menu, MenuSection::Armor));
+        if let Some(km) = st.key_open_menu {
+            while km.consume_click(host) == Ok(true) {
+                open_req = Some((OverlayMode::Menu, MenuSection::Armor));
+            }
         }
-        while host.consume_click(MOD_ID, KEY_HUD_EDITOR) {
-            open_req = Some((OverlayMode::HudEditor, MenuSection::Armor));
+        if let Some(km) = st.key_hud_editor {
+            while km.consume_click(host) == Ok(true) {
+                open_req = Some((OverlayMode::HudEditor, MenuSection::Armor));
+            }
         }
-        while host.consume_click(MOD_ID, KEY_ACCOUNTS) {
-            open_req = Some((OverlayMode::Menu, MenuSection::Accounts));
+        if let Some(km) = st.key_accounts {
+            while km.consume_click(host) == Ok(true) {
+                open_req = Some((OverlayMode::Menu, MenuSection::Accounts));
+            }
         }
 
         if let Some((mode, section)) = open_req {
@@ -394,11 +588,11 @@ impl Hooks for PvpLingMod {
             }
         }
 
-        st.flush_if_dirty(host, false);
+        st.flush_mut(host, false);
     }
 
     fn gui_layer_pre(&self, host: &dyn ClientHost, event: &mut GuiLayerPreEvent<'_>) -> Flow {
-        if event.layer != VANILLA_EFFECTS_LAYER {
+        if event.layer != VANILLA_EFFECTS_LAYER || !host.on(MOD_ID) {
             return Flow::Continue;
         }
         let mut st = self.lock_state();
@@ -413,96 +607,11 @@ impl Hooks for PvpLingMod {
         Flow::Continue
     }
 
-    fn gui_layer_draw(&self, host: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_>) {
-        let mut st = self.lock_state();
-        st.ensure_loaded(host);
-        if !st.config.enabled {
-            return;
-        }
-
-        let text_shadow = st.config.general.text_shadow;
-        match event.layer {
-            LAYER_SATURATION => {
-                if let Some(player) = host.local_player() {
-                    let living = resolve_local_living(host);
-                    let sat_cfg = st.config.saturation.clone();
-                    render_saturation_overlay(
-                        event.draw,
-                        host,
-                        player,
-                        living,
-                        &sat_cfg,
-                        &mut st.food_cache,
-                        text_shadow,
-                    );
-                }
-            }
-            LAYER_ARMOR => {
-                st.frame_armor_rect = None;
-                if st.overlay == OverlayMode::HudEditor || !st.config.armor.enabled {
-                    return;
-                }
-                let Some(living) = resolve_local_living(host) else {
-                    return;
-                };
-                let slots = collect_live_armor(host, living);
-                let Some(box_size) = measure_armor_hud(event.draw, &slots, &st.config.armor) else {
-                    return;
-                };
-                let screen = event.draw.size();
-                let exclusions = host.screen_exclusion();
-                let rect = st.config.armor.position.resolve(
-                    box_size,
-                    screen,
-                    st.config.general.safe_margin_px,
-                    &exclusions,
-                );
-                st.frame_armor_rect = Some(rect);
-                render_armor_hud(
-                    event.draw,
-                    &slots,
-                    &st.config.armor,
-                    rect,
-                    host.millis(),
-                    text_shadow,
-                );
-            }
-            LAYER_EFFECTS => {
-                if st.overlay == OverlayMode::HudEditor || !st.config.effects.enabled {
-                    return;
-                }
-                let Some(living) = resolve_local_living(host) else {
-                    return;
-                };
-                let eff_cfg = st.config.effects.clone();
-                let entries = st.effects_cache.collect_live_effects(host, living, &eff_cfg);
-                let Some(box_size) = measure_effects_hud(event.draw, &entries, &eff_cfg) else {
-                    return;
-                };
-                let screen = event.draw.size();
-                let exclusions = host.screen_exclusion();
-                let safe = st.config.general.safe_margin_px;
-                let mut rect = eff_cfg.position.resolve(box_size, screen, safe, &exclusions);
-                if st.config.general.prevent_overlap
-                    && let Some(armor_rect) = st.frame_armor_rect
-                {
-                    rect = prevent_overlap(rect, armor_rect, screen, safe);
-                }
-                render_effects_hud(
-                    event.draw,
-                    &entries,
-                    &eff_cfg,
-                    rect,
-                    host.millis(),
-                    text_shadow,
-                );
-            }
-            _ => {}
-        }
-    }
-
-    fn gui_render_post(&self, _host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
-        if event.gui_hidden || !event.focused {
+    fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+        if !host.on(MOD_ID)
+            || host.hud_mode() != HudMode::AllVisible
+            || !host.window_focused()
+        {
             return;
         }
         let st = self.lock_state();
@@ -512,12 +621,15 @@ impl Hooks for PvpLingMod {
         {
             return;
         }
-        let screen = event.batch.size();
+        let screen = event.draw.size();
         let pill = PvpLingMenuUi::hud_touch_pill_rect(screen, st.config.general.safe_margin_px);
-        draw_pill_button(event.batch, pill, "PvPLing", true, false, false, false);
+        draw_pill_button(event.draw, pill, "PvPLing", true, false, false, false);
     }
 
     fn item_tooltip(&self, host: &dyn ClientHost, event: &mut ItemTooltipEvent<'_>) {
+        if !host.on(MOD_ID) {
+            return;
+        }
         let mut st = self.lock_state();
         st.ensure_loaded(host);
         if !st.config.enabled {
@@ -701,7 +813,7 @@ impl Hooks for PvpLingMod {
                                 EditorAction::BackToSettings => {
                                     st.editor_ui.clear_drag();
                                     st.overlay = OverlayMode::Menu;
-                                    st.flush_if_dirty(host, true);
+                                    st.flush_disk_if_dirty(host, true);
                                 }
                             }
                             event.cancelled = true;
@@ -848,7 +960,7 @@ impl Hooks for PvpLingMod {
                     MenuEvent::ConfigMutated => {
                         st.config = cfg;
                         st.config_dirty = true;
-                        st.flush_if_dirty(host, true);
+                        st.flush_disk_if_dirty(host, true);
                     }
                     MenuEvent::EnterHudEditor => {
                         st.overlay = OverlayMode::HudEditor;
@@ -865,7 +977,7 @@ impl Hooks for PvpLingMod {
             OverlayMode::HudEditor => {
                 if st.editor_ui.active_drag.is_some() {
                     st.editor_ui.clear_drag();
-                    st.flush_if_dirty(host, true);
+                    st.flush_disk_if_dirty(host, true);
                 }
                 event.cancelled = true;
                 Flow::Cancel
@@ -916,7 +1028,7 @@ impl Hooks for PvpLingMod {
                 if event.key == "key.keyboard.escape" {
                     st.editor_ui.clear_drag();
                     st.overlay = OverlayMode::Menu;
-                    st.flush_if_dirty(host, true);
+                    st.flush_disk_if_dirty(host, true);
                 }
                 event.cancelled = true;
                 Flow::Cancel

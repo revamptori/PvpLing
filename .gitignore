@@ -1,5 +1,9 @@
 /target/
+/.sunrise/
+.sunrise/
 /.horizon/
+.horizon/
 /Cargo.lock
 *.swp
+*.swo
 .DS_Store
